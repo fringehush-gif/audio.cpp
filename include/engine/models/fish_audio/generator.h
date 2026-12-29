@@ -50,7 +50,7 @@ public:
         const std::vector<FishAudioBatchItem> & items,
         bool mem_saver,
         const std::function<void(size_t, FishAudioGenerationResult)> & on_result);
-    // Offline decode window in codec frames; 0 decodes the whole generation in one graph.
+    // Offline decode window in codec frames; 0 prefers one full graph with CUDA workspace recovery.
     void set_codec_window_frames(int64_t frames);
     // Decode offline windows on a worker while the AR model generates (needs a window).
     void set_codec_overlap(bool enabled) { codec_overlap_ = enabled; }

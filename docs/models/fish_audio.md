@@ -133,6 +133,16 @@ request. The model must be configured with `mode=offline`.
 |---|---|---:|---|
 | `multi_reference_cond` | JSON array | not set | Ordered Fish Audio reference conditioning pairs. Each entry requires `audio` and `text`. |
 
+## Automatic offline decoder recovery
+
+With the default whole-clip decoder on CUDA, audio.cpp measures the graph
+workspace before decoding clips longer than 32 codec frames. If the graph
+exceeds available memory or its workspace allocation fails, the decoder tries
+32-frame causal windows using the already generated codes. This can change
+waveform rounding. The trace reports `fish_codec.offline.recovery_window_frames`
+on recovery. An explicit positive `codec_window_frames` keeps its chosen size.
+This does not recover failures during model loading or token generation.
+
 ## Session Options (use with `--session-option`)
 
 | Option | Values | Default | Meaning |
@@ -150,7 +160,7 @@ request. The model must be configured with `mode=offline`.
 | `fish_audio.ar_weight_context_mb` | integer MiB >= 1 | `32` | AR weight context size. |
 | `fish_audio.codec_graph_arena_mb` | integer MiB >= 1 | `512` | Codec graph arena size. |
 | `fish_audio.codec_weight_context_mb` | integer MiB >= 1 | `32` | Codec weight context size. |
-| `fish_audio.codec_window_frames` | integer >= 0 | `0` | Offline codec decode window in frames. `0` decodes the whole generation in one graph, released after each request; that graph needs about 5 MiB of device memory per frame (about 4.5 GB for a 600-character take). With a window, device memory for the decode is bounded by the window (about 0.5 GB at 32 frames on CUDA) and the window graph is reused by the next request. Turn it on (`32`) where the whole decode does not fit beside the model, for example long takes on a 12 GB card, where it otherwise fails or, on WSL2, spills into shared system memory. Audio differs from whole-generation decoding by GEMM rounding only. |
+| `fish_audio.codec_window_frames` | integer >= 0 | `0` | Offline codec decode window in frames. The default 0 prefers one full graph. On CUDA, clips longer than 32 frames can fall back to 32-frame windows if the workspace does not fit. Set 32 to use windows directly. A full graph needs roughly 5 MiB per frame. An explicit window bounds workspace and allows graph reuse across requests. |
 | `fish_audio.codec_overlap` | bool | `false` | With a decode window, decode each window on a worker thread while the AR model generates, so only the last window is decoded after generation. The codec runs on its own backend stream; codes are unchanged. `fish_audio.codec_decode_ms` then reports only the wait after generation. It adds a worker thread that shares the device with the AR model, so where the whole decode fits it is not expected to be faster; turn it on together with `codec_window_frames` to hide the window decodes behind generation. |
 
 To prepare a Fish Speech Lightning checkpoint, use its training alpha (not alpha/r):

@@ -1,4 +1,5 @@
 #include "engine/framework/codecs/fish_dac_codec_runtime.h"
+#include "fish_dac_decode_policy.h"
 
 #include "engine/framework/audio/conversion.h"
 #include "engine/framework/audio/resampling.h"
@@ -1370,14 +1371,32 @@ struct DecodeGraph {
         constants_.finish_graph();
         constants_.ensure_uploaded();
         gallocr_.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_)));
-        if (gallocr_ == nullptr || !ggml_gallocr_alloc_graph(gallocr_.get(), graph_)) {
-            throw std::runtime_error("failed to allocate Fish DAC codec decode graph");
+        if (gallocr_ == nullptr) {
+            throw std::runtime_error("failed to create Fish DAC codec decode allocator");
         }
         if (streaming) {
+            if (!ggml_gallocr_alloc_graph(gallocr_.get(), graph_)) {
+                throw std::runtime_error("failed to allocate Fish DAC codec decode graph");
+            }
             debug::timing_log_scalar("fish_codec.stream.graph_frames", frames);
             debug::timing_log_scalar("fish_codec.stream.graph_buffer_mb",
                 static_cast<double>(ggml_gallocr_get_buffer_size(gallocr_.get(), 0)) / (1024 * 1024));
         }
+    }
+
+    detail::DecodeWorkspace prepare_offline(std::optional<size_t> available) {
+        return detail::prepare_decode_workspace(available, [&] {
+            size_t bytes = 0;
+            ggml_gallocr_reserve_n_size(gallocr_.get(), graph_, nullptr, nullptr, &bytes);
+            debug::timing_log_scalar("fish_codec.offline.graph_buffer_mb",
+                static_cast<double>(bytes) / (1024 * 1024));
+            return bytes;
+        }, [&] {
+            // reserve_n_size leaves a plan without buffers. Explicitly reserve
+            // before alloc_graph can reuse that plan.
+            if (available && !ggml_gallocr_reserve(gallocr_.get(), graph_)) return false;
+            return ggml_gallocr_alloc_graph(gallocr_.get(), graph_);
+        });
     }
 
     ~DecodeGraph() {
@@ -2002,12 +2021,31 @@ public:
     runtime::AudioBuffer decode_codes(const FishDacCodes & codes) {
         if (decode_graph_ == nullptr || !decode_graph_->matches(codes.frames, execution_.backend(), threads_)) {
             decode_graph_.reset();
-            decode_graph_ = std::make_unique<DecodeGraph>(
+            auto graph = std::make_unique<DecodeGraph>(
                 component_->impl_->config,
                 component_->impl_->weights,
                 execution_,
                 graph_arena_bytes_,
                 codes.frames);
+            // Never interrupt an incremental decoder or change a caller's
+            // explicit window. Recover only before the first offline sample.
+            const bool recoverable = execution_.backend_type() == core::BackendType::Cuda &&
+                codes.frames > detail::kRecoveryWindow && !stream_decode_last_ && !window_graph_;
+            std::optional<size_t> available;
+            if (recoverable) {
+                const auto memory = core::query_backend_memory(execution_.backend(), execution_.config().device);
+                if (memory.available) available = static_cast<size_t>(memory.free_bytes);
+            }
+            const auto result = graph->prepare_offline(available);
+            if (result != detail::DecodeWorkspace::Ready) {
+                if (!recoverable) throw std::runtime_error("failed to allocate Fish DAC codec decode graph");
+                graph.reset();
+                debug::trace_log_scalar("fish_codec.offline.over_budget",
+                    result == detail::DecodeWorkspace::OverBudget ? 1 : 0);
+                debug::trace_log_scalar("fish_codec.offline.recovery_window_frames", detail::kRecoveryWindow);
+                return decode_codes_windowed(codes, detail::kRecoveryWindow);
+            }
+            decode_graph_ = std::move(graph);
         }
         return decode_graph_->run(codes);
     }

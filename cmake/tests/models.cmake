@@ -437,6 +437,11 @@ if (firered_vad IN_LIST AUDIOCPP_LINKED_MODELS)
     target_link_libraries(firered_vad_probe PRIVATE engine_runtime ggml)
 endif()
 
+# Offline Fish DAC is shared by S2 and Drama 3.
+if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS OR fish_drama3 IN_LIST AUDIOCPP_LINKED_MODELS)
+    add_engine_test(fish_dac_decode_policy_test tests/fish_audio/decode_policy_test.cpp)
+endif()
+
 # fish_audio
 if (fish_audio IN_LIST AUDIOCPP_LINKED_MODELS)
     add_engine_test(fish_audio_text_chunk_mode_test tests/fish_audio/text_chunk_mode_test.cpp)
