@@ -375,6 +375,16 @@ struct MiniMaxMusic3ArRuntime::Impl {
         return (required + kv_cache_alignment - 1) / kv_cache_alignment * kv_cache_alignment;
     }
 
+    void start_prompt_decode(runtime::TransformerBatchedKVState state, int64_t capacity) {
+        // Batched prefill has synchronized and copied its outputs to the host.
+        // In CUDA memory-saver mode retire its graph before allocating the decode
+        // cache. The temporary host KV can die as soon as the import completes.
+        if (evict_cuda_graph_cache_on_release && execution.backend_type() == core::BackendType::Cuda) {
+            global_runtime->release_runtime_graphs();
+        }
+        global_runtime->start_decode_embeddings_batched(state, capacity);
+    }
+
     void generate_frame_hiddens_into(
         const MiniMaxMusic3Request & request,
         int64_t target_frames,
@@ -386,7 +396,7 @@ struct MiniMaxMusic3ArRuntime::Impl {
         const int64_t prompt_steps = static_cast<int64_t>(prompt.conditional_ids.size());
         const int64_t required_cache_steps = decode_capacity(prompt_steps + target_frames);
         auto prefill = global_runtime->prefill_tokens_batched(batch2_prompt_ids(prompt), 2, prompt_steps);
-        global_runtime->start_decode_embeddings_batched(prefill.state, required_cache_steps);
+        start_prompt_decode(std::move(prefill.state), required_cache_steps);
 
         ArStepState state;
         assign_step_outputs(std::move(prefill.logits), prefill.hidden, state);
@@ -496,7 +506,7 @@ struct MiniMaxMusic3ArRuntime::Impl {
             MiniMaxMusic3Request master_request = request;
             master_request.seed = take_seeds[0];
             auto prefill2 = global_runtime->prefill_tokens_batched(batch2_prompt_ids(prompt), 2, prompt_steps);
-            global_runtime->start_decode_embeddings_batched(prefill2.state, required_cache_steps);
+            start_prompt_decode(std::move(prefill2.state), required_cache_steps);
             ArStepState state;
             assign_step_outputs(std::move(prefill2.logits), prefill2.hidden, state);
             std::mt19937 master_rng(static_cast<uint32_t>(master_request.seed));
@@ -573,7 +583,7 @@ struct MiniMaxMusic3ArRuntime::Impl {
                 prompt_ids.insert(prompt_ids.end(), pair_ids.begin(), pair_ids.end());
             }
             auto prefill = global_runtime->prefill_tokens_batched(prompt_ids, rows, prompt_steps);
-            global_runtime->start_decode_embeddings_batched(prefill.state, required_cache_steps);
+            start_prompt_decode(std::move(prefill.state), required_cache_steps);
             master_logits = std::move(prefill.logits);
             master_hidden = std::move(prefill.hidden);
             forked_at = 0;
