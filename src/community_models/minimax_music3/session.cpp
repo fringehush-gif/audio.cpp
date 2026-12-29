@@ -174,7 +174,8 @@ runtime::ModelCliInterface minimax_music3_cli_interface() {
         {"minimax_music3.graph_arena_mb", "int", "Host graph-metadata arena size in MiB, not device workspace.", false, "32", "1"},
         {"minimax_music3.weight_context_mb", "int", "Weight context size in MiB.", false, "32", "1"},
         {"minimax_music3.mem_saver", "bool", "Load large generation stages only while they are needed to reduce peak VRAM.", false, "true"},
-        {"minimax_music3.pipeline_overlap", "bool", "Overlap AR decoding with per-chunk condition/flow/vocoder work on a second backend stream. Requires mem_saver=false; combining with mem_saver=true is an error. Long requests and nondefault chunk hops use the sequential pipeline.", false, "false"},
+        {"minimax_music3.pipeline_overlap", "bool", "Overlap AR decoding with condition, flow and vocoder work. Requires mem_saver=false. Custom chunk hops and single-device requests above 600 frames run sequentially.", false, "false"},
+        {"minimax_music3.denoise_device", "int", "CUDA device index for condition, flow and vocoder. Requires a distinct device and explicit CUDA. Omit to use the AR device.", false, std::nullopt, "0"},
         {"minimax_music3.perf_mode", "off|cuda_perf", "cuda_perf requests backend-specific KV alignment, implicit GEMM where supported and F16 temporal DAC filters with native storage on any backend. Explicit settings take precedence.", false, "off"},
         {"minimax_music3.kv_cache_alignment", "int", "AR KV capacity and attention prefix alignment in tokens. Defaults to 1 (disabled). With cuda_perf, CUDA, MUSA, HIP and Vulkan use 256, Metal uses 64 and other backends keep 1. Explicit values override the preset. Alignment can change sampled tokens.", false, std::nullopt, "1"},
     };
@@ -240,7 +241,8 @@ MiniMaxMusic3Session::MiniMaxMusic3Session(
         weight_type,
         memory_saver,
         pipeline_overlap,
-        perf_options_from_session(this->options(), execution_context().backend_type(), assets_->config.qwen.max_position_embeddings));
+        perf_options_from_session(this->options(), execution_context().backend_type(), assets_->config.qwen.max_position_embeddings),
+        runtime::parse_int_option(this->options().options, {"minimax_music3.denoise_device"}));
 }
 
 MiniMaxMusic3Session::~MiniMaxMusic3Session() = default;

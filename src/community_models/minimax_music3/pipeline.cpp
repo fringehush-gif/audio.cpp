@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -66,6 +67,32 @@ struct DenoisedChunk {
 
 }  // namespace
 
+core::BackendConfig detail::denoise_backend_config(const core::BackendConfig & primary, int device) {
+    if (primary.type != core::BackendType::Cuda || device < 0 || device == primary.device) {
+        throw std::runtime_error(
+            "minimax_music3.denoise_device requires explicit CUDA and a distinct non-negative device index");
+    }
+    auto config = primary;
+    config.device = device;
+    return config;
+}
+
+bool detail::can_overlap_chunks(bool split_devices, int64_t frames, int64_t custom_hop) {
+    // On one GPU, SM contention slowed the 60 s AR pass by 70%.
+    constexpr int64_t kSingleDeviceMaxFrames = 600;
+    return custom_hop <= 0 && (split_devices || frames <= kSingleDeviceMaxFrames);
+}
+
+detail::ChunkGeometry detail::chunk_geometry(const MiniMaxMusic3Config & config, int64_t hop_frames) {
+    // At 44.1 kHz, 200 frames yield 689 latents but a 100-frame hop yields 344.
+    // The odd remainder belongs to the right crop, as in the sequential path.
+    const int64_t chunk = predicted_condition_frames(config, config.chunk_frames);
+    const int64_t kept = predicted_condition_frames(config, hop_frames);
+    const int64_t overlap = std::max<int64_t>(0, (chunk - kept) / 2);
+    const int64_t left = overlap / 2;
+    return {overlap, left, std::max<int64_t>(0, chunk - left - kept)};
+}
+
 void detail::append_cropped_interleaved_audio(
     runtime::AudioBuffer & destination,
     const runtime::AudioBuffer & chunk,
@@ -94,7 +121,8 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         assets::TensorStorageType storage_type,
         bool memory_saver,
         bool pipeline_overlap,
-        MiniMaxMusic3PerfOptions perf)
+        MiniMaxMusic3PerfOptions perf,
+        std::optional<int> denoise_device)
         : execution(input_execution),
           assets(std::move(input_assets)),
           graph_arena_bytes(graph_arena_bytes),
@@ -116,7 +144,26 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
             throw std::runtime_error(
                 "MiniMax Music 3 pipeline_overlap requires mem_saver=false (all stages stay resident)");
         }
-        if (pipeline_overlap) {
+        if (denoise_device) {
+            const auto config = detail::denoise_backend_config(execution.config(), *denoise_device);
+            const auto primary = ggml_backend_get_device(execution.backend());
+            const auto registry = primary ? ggml_backend_dev_backend_reg(primary) : nullptr;
+            const char * name = registry ? ggml_backend_reg_name(registry) : nullptr;
+            if (!name || std::string_view(name) != "CUDA") {
+                throw std::runtime_error("minimax_music3.denoise_device requires the CUDA registry");
+            }
+            secondary_execution = std::make_unique<core::ExecutionContext>(config);
+            const auto secondary = ggml_backend_get_device(secondary_execution->backend());
+            if (!secondary || secondary == primary || ggml_backend_dev_backend_reg(secondary) != registry) {
+                throw std::runtime_error("minimax_music3.denoise_device did not resolve to a second CUDA device");
+            }
+            // Keep the primary RNG grid for both predicted and actual offsets.
+            // Only the physical device that launches the flow noise kernel changes.
+            sampling_policy.cuda_device_index = config.device;
+            engine::debug::timing_log_scalar("minimax_music3.pipeline.ar_device", execution.config().device);
+            engine::debug::timing_log_scalar("minimax_music3.pipeline.denoise_device", config.device);
+        }
+        if (pipeline_overlap && !denoise_device) {
             // The AR stage runs a stream of short kernels that must not queue
             // behind the denoise stream's long GEMM waves, so this context's
             // lazily created streams get the highest CUDA priority. The
@@ -128,7 +175,7 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
             ggml_backend_synchronize(execution.backend());
             core::set_backend_stream_priority(execution.backend(), 0);
             ar = make_ar();
-            overlap_execution = std::make_unique<core::ExecutionContext>(execution.config());
+            secondary_execution = std::make_unique<core::ExecutionContext>(execution.config());
             condition = make_condition();
             flow = make_flow();
             vocoder = make_vocoder();
@@ -146,7 +193,7 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
     }
 
     core::ExecutionContext & denoise_execution() {
-        return overlap_execution != nullptr ? *overlap_execution : execution;
+        return secondary_execution != nullptr ? *secondary_execution : execution;
     }
 
     runtime::AudioBuffer generate(const MiniMaxMusic3Request & request) {
@@ -165,14 +212,9 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         const int64_t target_frames = std::min<int64_t>(
             assets->config.max_audio_frames,
             static_cast<int64_t>(request.duration_sec * static_cast<double>(assets->config.frame_rate)));
-        // Overlap pays off only while the flow tail can hide under AR slack;
-        // on long requests the constant SM contention degrades AR far more
-        // than the tail saves (measured +70% AR at 60 s), so it is applied
-        // to short requests only.
-        constexpr int64_t kOverlapMaxFrames = 600;
-        if (pipeline_overlap && target_frames <= kOverlapMaxFrames &&
-            request.flow_chunk_hop_frames <= 0) {
-            return generate_overlapped(request, target_frames);
+        const bool split_devices = denoise_execution().config().device != execution.config().device;
+        if (pipeline_overlap && detail::can_overlap_chunks(split_devices, target_frames, request.flow_chunk_hop_frames)) {
+            return generate_overlapped(request, target_frames, split_devices);
         }
         if (pipeline_overlap) {
             engine::debug::timing_log_scalar("minimax_music3.pipeline.overlap_skipped_long", 1.0);
@@ -267,15 +309,8 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         uint64_t rng_offset_blocks) {
         const int64_t hidden_frame_width =
             assets->config.condition.condition_layers * assets->config.qwen.hidden_size;
-        // Chunk geometry from the effective hop: kept = latents(hop),
-        // overlap = (chunk - kept)/2, left crop = overlap/2. Hop 100 yields
-        // the historical 86/258/172 unchanged.
         const int64_t hop_frames = effective_chunk_hop(assets->config, caller_request);
-        const int64_t chunk_latents = predicted_condition_frames(assets->config, assets->config.chunk_frames);
-        const int64_t kept_latents = predicted_condition_frames(assets->config, hop_frames);
-        const int64_t overlap_latents = std::max<int64_t>(0, (chunk_latents - kept_latents) / 2);
-        const int64_t crop_left = overlap_latents / 2;
-        const int64_t crop_right = std::max<int64_t>(0, chunk_latents - crop_left - kept_latents);
+        const auto [overlap_latents, crop_left, crop_right] = detail::chunk_geometry(assets->config, hop_frames);
         MiniMaxMusic3Request request = caller_request;
         request.flow_overlap_latent_length = overlap_latents;
         std::vector<DenoisedChunk> denoised;
@@ -379,8 +414,15 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
     // RNG consumption; if the AR stage ends early (EOS) or consumption differs
     // from the plan, the worker result is discarded and the exact sequential
     // stage runs instead, so output bytes never depend on the overlap.
-    runtime::AudioBuffer generate_overlapped(const MiniMaxMusic3Request & request, int64_t target_frames) {
+    runtime::AudioBuffer generate_overlapped(
+        const MiniMaxMusic3Request & caller_request, int64_t target_frames, bool split_devices) {
         const auto & config = assets->config;
+        // Keep the historical single-device overlap crops for compatibility.
+        const auto geometry = split_devices
+            ? detail::chunk_geometry(config, config.chunk_hop_frames)
+            : detail::ChunkGeometry{caller_request.flow_overlap_latent_length, kCropLeftLatent, kCropRightLatent};
+        MiniMaxMusic3Request request = caller_request;
+        request.flow_overlap_latent_length = geometry.overlap;
         const int64_t hidden_frame_width = config.condition.condition_layers * config.qwen.hidden_size;
 
         struct ChunkPlan {
@@ -418,7 +460,7 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         // The AR stage appends into this reserved buffer without reallocating,
         // so the base pointer is stable for the whole overlapped run; the
         // worker reads only rows already published through rows_done.
-        const float * const hidden_rows = frame_hiddens.data();
+        const float * hidden_rows = nullptr;
 
         std::mutex progress_mutex;
         std::condition_variable progress_cv;
@@ -431,9 +473,12 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         worker_audio.sample_rate = config.vocoder.sample_rate;
         worker_audio.channels = 2;
 
+        std::exception_ptr ar_error;
+        double first_chunk_ms = -1.0;
         const auto denoise_start = Clock::now();
-        std::thread worker([&]() {
+        std::thread worker([&, run = core::current_run_cancellation_state()]() {
             try {
+                core::set_thread_run_cancellation_state(run);
                 std::vector<float> previous_latent;
                 std::vector<float> previous_condition;
                 auto & condition_runtime = ensure_condition();
@@ -444,7 +489,7 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
                     {
                         std::unique_lock<std::mutex> lock(progress_mutex);
                         progress_cv.wait(lock, [&] { return rows_done >= plan.end || ar_finished; });
-                        if (rows_done < plan.end) {
+                        if ((ar_finished && ar_error) || rows_done < plan.end) {
                             worker_valid.store(false, std::memory_order_release);
                             return;
                         }
@@ -485,10 +530,13 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
                         "minimax_music3.vocoder.total_ms",
                         engine::debug::elapsed_ms(vocoder_start, Clock::now()));
                     const int64_t left =
-                        chunk_index == 0 ? 0 : kCropLeftLatent * config.vocoder.hop_length;
+                        chunk_index == 0 ? 0 : geometry.left * config.vocoder.hop_length;
                     const int64_t right =
-                        chunk_index + 1 == plans.size() ? 0 : kCropRightLatent * config.vocoder.hop_length;
+                        chunk_index + 1 == plans.size() ? 0 : geometry.right * config.vocoder.hop_length;
                     detail::append_cropped_interleaved_audio(worker_audio, audio, left, right);
+                    if (chunk_index == 0) {
+                        first_chunk_ms = engine::debug::elapsed_ms(denoise_start, Clock::now());
+                    }
                 }
             } catch (...) {
                 worker_error = std::current_exception();
@@ -497,11 +545,15 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         });
 
         uint64_t rng_offset_blocks = 0;
-        std::exception_ptr ar_error;
         try {
             const std::function<void(int64_t)> progress = [&](int64_t frame) {
+                // A failed worker publishes its exception before clearing worker_valid.
+                if (!worker_valid.load(std::memory_order_acquire) && worker_error) {
+                    std::rethrow_exception(worker_error);
+                }
                 {
                     std::lock_guard<std::mutex> lock(progress_mutex);
+                    if (!hidden_rows) hidden_rows = frame_hiddens.data();
                     rows_done = frame;
                 }
                 progress_cv.notify_one();
@@ -517,9 +569,14 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
             ar_finished = true;
         }
         progress_cv.notify_one();
+        const double ar_finished_ms = engine::debug::elapsed_ms(denoise_start, Clock::now());
         worker.join();
         if (ar_error != nullptr) {
             std::rethrow_exception(ar_error);
+        }
+        engine::debug::timing_log_scalar("minimax_music3.pipeline.ar_finished_ms", ar_finished_ms);
+        if (first_chunk_ms >= 0.0) {
+            engine::debug::timing_log_scalar("minimax_music3.pipeline.first_chunk_ms", first_chunk_ms);
         }
         release_ar_after_phase();
 
@@ -685,7 +742,7 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
     bool memory_saver = true;
     bool pipeline_overlap = false;
     MiniMaxMusic3PerfOptions perf;
-    std::unique_ptr<core::ExecutionContext> overlap_execution;
+    std::unique_ptr<core::ExecutionContext> secondary_execution;
     std::unique_ptr<MiniMaxMusic3ArRuntime> ar;
     std::unique_ptr<MiniMaxMusic3ConditionEncoderRuntime> condition;
     std::unique_ptr<MiniMaxMusic3FlowSamplerRuntime> flow;
@@ -701,7 +758,8 @@ MiniMaxMusic3PipelineRuntime::MiniMaxMusic3PipelineRuntime(
     assets::TensorStorageType storage_type,
     bool memory_saver,
     bool pipeline_overlap,
-    MiniMaxMusic3PerfOptions perf)
+    MiniMaxMusic3PerfOptions perf,
+    std::optional<int> denoise_device)
     : impl_(std::make_unique<Impl>(
           execution,
           std::move(assets),
@@ -710,7 +768,8 @@ MiniMaxMusic3PipelineRuntime::MiniMaxMusic3PipelineRuntime(
           storage_type,
           memory_saver,
           pipeline_overlap,
-          perf)) {}
+          perf,
+          denoise_device)) {}
 
 MiniMaxMusic3PipelineRuntime::~MiniMaxMusic3PipelineRuntime() = default;
 

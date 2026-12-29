@@ -26,6 +26,41 @@ void require_vector_eq(
     }
 }
 
+void test_denoise_device_and_overlap_policy() {
+    using namespace engine;
+    using models::minimax_music3::detail::can_overlap_chunks;
+    using models::minimax_music3::detail::denoise_backend_config;
+    const models::minimax_music3::MiniMaxMusic3Config music;
+    const auto crop = models::minimax_music3::detail::chunk_geometry(music, music.chunk_hop_frames);
+    test::require(crop.overlap == 172 && crop.left == 86 && crop.right == 259,
+                  "split-device overlap must keep exactly 344 latents per interior chunk");
+    core::BackendConfig config;
+    config.type = core::BackendType::Cuda;
+    config.device = 1;
+    config.threads = 4;
+    config.impl = "test";
+    const auto secondary = denoise_backend_config(config, 0);
+    test::require(config.device == 1 && secondary.device == 0 && secondary.type == config.type &&
+                  secondary.threads == config.threads && secondary.impl == config.impl,
+                  "placement must only change the secondary device");
+    const auto rejected = [&](int device) {
+        try {
+            (void)denoise_backend_config(config, device);
+            return false;
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+    };
+    test::require(rejected(-1) && rejected(1), "invalid or identical secondary device accepted");
+    config.type = core::BackendType::Cpu;
+    test::require(rejected(0), "non-CUDA placement accepted");
+    test::require(can_overlap_chunks(false, 600, 0) && !can_overlap_chunks(false, 601, 0),
+                  "same-device overlap cutoff changed");
+    test::require(can_overlap_chunks(true, 4500, 0), "split devices should overlap a long take");
+    test::require(!can_overlap_chunks(true, 4500, 150) && !can_overlap_chunks(false, 600, 150),
+                  "custom hop must retain sequential execution");
+}
+
 void test_projects_an_offset_frame_window_without_repacking() {
     const std::vector<float> all_frames{
         0.0F, 0.0F, 0.0F,
@@ -92,6 +127,7 @@ void test_append_rejects_mismatched_output_format() {
 
 int main() {
     try {
+        test_denoise_device_and_overlap_policy();
         test_projects_an_offset_frame_window_without_repacking();
         test_projection_rejects_a_truncated_window();
         test_appends_only_the_uncropped_stereo_frames();

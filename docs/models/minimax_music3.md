@@ -114,7 +114,27 @@ and flow stages have to reserve enough room for longer generated sequences.
 | `minimax_music3.mem_saver` | `bool` | `true` | Load large generation stages only while they are needed to reduce peak VRAM. |
 | `minimax_music3.perf_mode` | `off`, `cuda_perf` | `off` | The optional `cuda_perf` preset works across backends. It requests backend-specific KV alignment, implicit GEMM and F16 temporal DAC filters with native storage. |
 | `minimax_music3.kv_cache_alignment` | `int` | `1` | Aligns AR KV capacity and attention prefix length in tokens. Set `1` to disable both. |
-| `minimax_music3.pipeline_overlap` | `bool` | `false` | Overlap AR decoding with condition/flow/vocoder work on a second backend stream. Requires mem_saver=false; mem_saver=true is an error. Long requests and nondefault chunk hops use sequential execution. |
+| `minimax_music3.pipeline_overlap` | `bool` | `false` | Overlap AR decoding with condition, flow and vocoder work. Requires mem_saver=false. Custom chunk hops and single-device requests above 600 frames run sequentially. |
+| `minimax_music3.denoise_device` | `int` | omitted | CUDA device index for condition, flow and vocoder. Requires a distinct device and explicit CUDA. Omit to use the AR device. |
+
+## Two CUDA devices
+
+Select indices from `audiocpp_cli --list-devices`. For example, with the language model and
+depth decoder on CUDA 0, add `--backend cuda --device 0 --session-option minimax_music3.denoise_device=1`.
+The default schedule still runs stages sequentially. The devices exchange published
+frame data through host memory. No peer access is required.
+
+To overlap a single take, also pass `--session-option minimax_music3.mem_saver=false` and
+`--session-option minimax_music3.pipeline_overlap=true`. Each device must fit its own
+weights and workspaces. Distinct devices allow overlap beyond 600 frames. Custom
+chunk hops and ensemble requests retain the sequential stage schedule. Early stops
+can discard speculative work and replay the denoising stages. The flow noise uses the
+primary device's random number layout. Floating-point kernels can still differ by GPU.
+
+With timing enabled, `minimax_music3.pipeline.first_chunk_ms` and
+`minimax_music3.pipeline.ar_finished_ms` measure elapsed time from the same start.
+A first chunk completed before AR finishes demonstrates overlap. Check
+`minimax_music3.pipeline.overlap_fallback` for replay.
 
 ## Component Selection
 
