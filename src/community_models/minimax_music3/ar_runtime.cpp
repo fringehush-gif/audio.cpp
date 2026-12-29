@@ -355,6 +355,20 @@ struct MiniMaxMusic3ArRuntime::Impl {
         return prompt_builder.build(request.prompt, request.lyrics);
     }
 
+    modules::CausalDecoderBatchedPrefillResult prefill_prompt(
+        const std::vector<int32_t> & ids, int64_t batch, int64_t steps) {
+        if (global_weights.token_embedding.shape.dims[0] == assets->config.qwen.vocab_size) {
+            return global_runtime->prefill_tokens_batched(ids, batch, steps);
+        }
+        constexpr auto name = "model.embed_tokens.weight";
+        auto rows = assets->language_model_weights->try_read_matrix_rows(name, ids);
+        assets->language_model_weights->release_storage();
+        if (!rows) throw std::runtime_error("MiniMax Music 3 prompt rows unavailable");
+        auto values = assets::tensor_data_to_f32(name, *rows);
+        rows.reset();
+        return global_runtime->prefill_embeddings_batched(values, batch, steps);
+    }
+
     void assign_step_outputs(
         std::vector<float> logits,
         const std::vector<float> & hidden,
@@ -385,7 +399,7 @@ struct MiniMaxMusic3ArRuntime::Impl {
         const auto prompt = prompt_from_request(request);
         const int64_t prompt_steps = static_cast<int64_t>(prompt.conditional_ids.size());
         const int64_t required_cache_steps = decode_capacity(prompt_steps + target_frames);
-        auto prefill = global_runtime->prefill_tokens_batched(batch2_prompt_ids(prompt), 2, prompt_steps);
+        auto prefill = prefill_prompt(batch2_prompt_ids(prompt), 2, prompt_steps);
         global_runtime->start_decode_embeddings_batched(prefill.state, required_cache_steps);
 
         ArStepState state;
@@ -495,7 +509,7 @@ struct MiniMaxMusic3ArRuntime::Impl {
         if (prefix > 0 && takes > 1) {
             MiniMaxMusic3Request master_request = request;
             master_request.seed = take_seeds[0];
-            auto prefill2 = global_runtime->prefill_tokens_batched(batch2_prompt_ids(prompt), 2, prompt_steps);
+            auto prefill2 = prefill_prompt(batch2_prompt_ids(prompt), 2, prompt_steps);
             global_runtime->start_decode_embeddings_batched(prefill2.state, required_cache_steps);
             ArStepState state;
             assign_step_outputs(std::move(prefill2.logits), prefill2.hidden, state);
@@ -572,7 +586,7 @@ struct MiniMaxMusic3ArRuntime::Impl {
             for (int64_t take = 0; take < takes; ++take) {
                 prompt_ids.insert(prompt_ids.end(), pair_ids.begin(), pair_ids.end());
             }
-            auto prefill = global_runtime->prefill_tokens_batched(prompt_ids, rows, prompt_steps);
+            auto prefill = prefill_prompt(prompt_ids, rows, prompt_steps);
             global_runtime->start_decode_embeddings_batched(prefill.state, required_cache_steps);
             master_logits = std::move(prefill.logits);
             master_hidden = std::move(prefill.hidden);

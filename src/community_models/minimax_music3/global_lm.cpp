@@ -3,6 +3,7 @@
 #include "engine/framework/modules/weight_binding.h"
 
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -188,11 +189,26 @@ MiniMaxMusic3Qwen3GlobalLMWeights load_minimax_music3_global_lm_weights(
         execution.backend_type(),
         "minimax_music3.global_lm.weights",
         weight_context_bytes);
-    out.token_embedding = out.store->load_tensor(
-        source,
-        "model.embed_tokens.weight",
-        storage_type,
-        {config.vocab_size, config.hidden_size});
+    const MiniMaxMusic3Prompt prompt;
+    constexpr auto embedding = "model.embed_tokens.weight";
+    assets::require_tensor_shape(source, embedding, {config.vocab_size, config.hidden_size});
+    // The global decoder consumes prompt embeddings once. Only the depth decoder
+    // and its feedback graph need random access to semantic rows during generation.
+    std::vector<int32_t> semantic_ids(prompt.semantic_vocab_size);
+    std::iota(semantic_ids.begin(), semantic_ids.end(), prompt.audio_code_offset);
+    const bool native_cuda = execution.backend_type() == core::BackendType::Cuda &&
+                             storage_type == assets::TensorStorageType::Native;
+    if (native_cuda && assets::resolve_tensor_storage_type(source, embedding, storage_type) ==
+                           assets::TensorStorageType::F16) {
+        if (auto rows = source.try_read_matrix_rows(embedding, semantic_ids)) {
+            out.token_embedding = out.store->make_tensor(
+                rows->shape, rows->type, rows->bytes.data(), rows->bytes.size());
+        }
+    }
+    if (!out.token_embedding.valid()) {
+        out.token_embedding = out.store->load_tensor(
+            source, embedding, storage_type, {config.vocab_size, config.hidden_size});
+    }
     out.qwen.token_embedding = out.token_embedding;
     out.qwen.stack.layers.reserve(static_cast<size_t>(config.layers));
     for (int64_t layer = 0; layer < config.layers; ++layer) {
@@ -200,21 +216,25 @@ MiniMaxMusic3Qwen3GlobalLMWeights load_minimax_music3_global_lm_weights(
     }
     out.qwen.final_norm = binding::norm_weight_from_source(*out.store, source, "model.norm", config.hidden_size);
     if (out.lm_head_layout == MiniMaxMusic3LmHeadLayout::FullVocab) {
-        const MiniMaxMusic3Prompt prompt;
         if (config.vocab_size < prompt.audio_code_offset + prompt.semantic_vocab_size ||
             config.vocab_size <= prompt.audio_end_token_id) {
             throw std::runtime_error("MiniMax Music 3 LM head does not cover its semantic/EOS token range");
         }
-        const auto head = source.require_tensor("lm_head.weight", storage_type, {config.vocab_size, config.hidden_size});
-        const size_t row_bytes = ggml_row_size(head.type, config.hidden_size);
-        std::vector<std::byte> compact(static_cast<size_t>(prompt.semantic_vocab_size + 1) * row_bytes);
-        std::memcpy(compact.data(), head.bytes.data() + static_cast<size_t>(prompt.audio_code_offset) * row_bytes,
-                    static_cast<size_t>(prompt.semantic_vocab_size) * row_bytes);
-        std::memcpy(compact.data() + static_cast<size_t>(prompt.semantic_vocab_size) * row_bytes,
-                    head.bytes.data() + static_cast<size_t>(prompt.audio_end_token_id) * row_bytes, row_bytes);
+        semantic_ids.push_back(prompt.audio_end_token_id);
+        auto rows = native_cuda ? source.try_read_matrix_rows("lm_head.weight", semantic_ids) : std::nullopt;
+        if (!rows) {
+            const auto head = source.require_tensor("lm_head.weight", storage_type, {config.vocab_size, config.hidden_size});
+            const size_t row_bytes = ggml_row_size(head.type, config.hidden_size);
+            rows = assets::TensorData{
+                core::TensorShape::from_dims({prompt.semantic_vocab_size + 1, config.hidden_size}), head.type,
+                std::vector<std::byte>(semantic_ids.size() * row_bytes)};
+            std::memcpy(rows->bytes.data(), head.bytes.data() + static_cast<size_t>(prompt.audio_code_offset) * row_bytes,
+                        static_cast<size_t>(prompt.semantic_vocab_size) * row_bytes);
+            std::memcpy(rows->bytes.data() + static_cast<size_t>(prompt.semantic_vocab_size) * row_bytes,
+                        head.bytes.data() + static_cast<size_t>(prompt.audio_end_token_id) * row_bytes, row_bytes);
+        }
         out.qwen.lm_head = {out.store->make_tensor(
-            core::TensorShape::from_dims({prompt.semantic_vocab_size + 1, config.hidden_size}),
-            head.type, compact.data(), compact.size()), std::nullopt};
+            rows->shape, rows->type, rows->bytes.data(), rows->bytes.size()), std::nullopt};
         out.lm_head_layout = MiniMaxMusic3LmHeadLayout::SemanticCompactV1;
     } else {
         out.qwen.lm_head = binding::linear_from_source(

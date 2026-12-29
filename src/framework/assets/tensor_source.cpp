@@ -933,6 +933,38 @@ public:
         return out;
     }
 
+    std::optional<TensorData> try_read_matrix_rows(
+        std::string_view name, const std::vector<int32_t> & ids) const override {
+        const auto & info = require_info(name);
+        if (info.shape.size() != 2 || info.shape[0] <= 0 || info.shape[1] <= 0 ||
+            info.shape[1] % ggml_blck_size(info.type) != 0 || ids.empty()) {
+            throw std::runtime_error("invalid GGUF row request: " + info.logical_name);
+        }
+        const size_t width = ggml_row_size(info.type, info.shape[1]);
+        if (!width || info.byte_size % width || info.byte_size / width != static_cast<size_t>(info.shape[0]) ||
+            ids.size() > std::numeric_limits<size_t>::max() / width ||
+            ids.size() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / info.shape[1])) {
+            throw std::runtime_error("invalid GGUF row size: " + info.logical_name);
+        }
+        for (const auto id : ids) {
+            if (id < 0 || id >= info.shape[0]) {
+                throw std::runtime_error("GGUF row index out of range: " + info.logical_name);
+            }
+        }
+        // Touch file pages in ascending order even for unordered prompt tokens.
+        std::vector<size_t> order(ids.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ids[a] < ids[b]; });
+        TensorData out{shape_from_dims({static_cast<int64_t>(ids.size()), info.shape[1]}), info.type,
+                       std::vector<std::byte>(ids.size() * width)};
+        auto lock = lock_storage();
+        const auto view = require_data_range(info);
+        for (const auto i : order) {
+            std::memcpy(out.bytes.data() + i * width, view.data() + static_cast<size_t>(ids[i]) * width, width);
+        }
+        return out;
+    }
+
     void set_backend_tensor(
         ggml_tensor * tensor,
         std::string_view name,

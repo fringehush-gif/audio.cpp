@@ -256,6 +256,28 @@ void test_safetensors_to_gguf_roundtrip() {
         source->require_metadata("singleton.conv.weight").shape == std::vector<int64_t>({2, 32, 1}),
         "GGUF lost an exact singleton tensor dimension");
 
+    for (const auto & name : {std::string("projection.weight"), long_embedding_name}) {
+        const auto full = source->require_tensor_data(name);
+        const size_t stride = full.bytes.size() / 2;
+        source->release_storage();
+        const std::vector<int32_t> ids{1, 0, 1};
+        const auto selected = source->try_read_matrix_rows(name, ids);
+        engine::test::require(selected && selected->bytes.size() == stride * ids.size(), "GGUF row count");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            engine::test::require(std::memcmp(selected->bytes.data() + i * stride,
+                                              full.bytes.data() + ids[i] * stride, stride) == 0,
+                                  "selected GGUF row differs from original");
+        }
+    }
+    for (const auto & ids : std::vector<std::vector<int32_t>>{{}, {-1}, {2}}) {
+        bool rejected = false;
+        try {
+            (void)source->try_read_matrix_rows(long_embedding_name, ids);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        engine::test::require(rejected, "invalid GGUF row request must be rejected");
+    }
     const auto bias = source->require_f32("projection.bias", {2});
     engine::test::require_close(bias[0], 1.25F, 0.0F, "bias[0]");
     engine::test::require_close(bias[1], -2.5F, 0.0F, "bias[1]");
