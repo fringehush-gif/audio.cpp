@@ -301,6 +301,36 @@ are rejected without staging, preserving alias equivalence.
 | `fish_drama3.codec_encoder_chunk_samples` | `int` | `0` | Reference-encoder convolution chunk size in samples at the codec sample rate. Use 0 for full encoding or a positive multiple of 512; default 0. Declared range: minimum 0. |
 | `fish_drama3.codec_backend` | `same`, `cpu` | `same` | Run the codec on the selected backend or on CPU. |
 
+### Split resident layers across two CUDA devices
+
+Use `audiocpp_cli --list-devices --json` to identify the two CUDA indices.
+The optional pair `fish_drama3.secondary_device` and
+`fish_drama3.secondary_layers` assigns the final N backbone layers to a
+second device, including attention, routed and shared experts and cached
+state. Input embedding, the output head and the tower stay on the primary
+device. The codec keeps its own existing backend policy.
+
+For example, with CUDA 0 as primary and CUDA 1 as secondary, add these
+arguments to a Drama 3 request to put the last 27 layers on CUDA 1:
+
+```text
+--backend cuda --device 0
+--session-option moe_cpu_expert_layers=0
+--session-option fish_drama3.secondary_device=1
+--session-option fish_drama3.secondary_layers=27
+--session-option fish_drama3.codec_window_frames=32
+```
+
+This is a fixed split. Budget each device separately for its weights,
+cache and scratch space. Use a smaller suffix if the second device is
+tight. CPU expert layers may occupy only the remaining prefix. Disk
+experts are incompatible. Omit both secondary options to keep the original
+placement. A different compute device can change rounding and the sampled
+take. Check your own load time, prompt processing and steady generation
+separately. To test a pair without a model download, run
+`fish_drama3_backbone_allocation_test dual-cuda 0 1` with the selected indices.
+
+
 ## Variants
 
 Both variants use `--family fish_drama3` and the same CLI and server routes.
