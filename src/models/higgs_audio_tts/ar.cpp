@@ -169,33 +169,15 @@ modules::DecoderLayerWeights load_layer_weights(
         store.load_f32_tensor(source, prefix + ".input_layernorm.weight", {config.hidden_size}),
         std::nullopt,
     };
-    {
-        const auto q = source.require_tensor(
-            prefix + ".self_attn.q_proj.weight",
-            storage_type,
-            {q_out, config.hidden_size});
-        const auto k = source.require_tensor(
-            prefix + ".self_attn.k_proj.weight",
-            storage_type,
-            {kv_out, config.hidden_size});
-        const auto v = source.require_tensor(
-            prefix + ".self_attn.v_proj.weight",
-            storage_type,
-            {kv_out, config.hidden_size});
-        if (q.type != k.type || q.type != v.type) {
-            throw std::runtime_error("Higgs TTS packed QKV weights require matching storage types");
-        }
-        std::vector<std::byte> packed;
-        packed.reserve(q.bytes.size() + k.bytes.size() + v.bytes.size());
-        packed.insert(packed.end(), q.bytes.begin(), q.bytes.end());
-        packed.insert(packed.end(), k.bytes.begin(), k.bytes.end());
-        packed.insert(packed.end(), v.bytes.begin(), v.bytes.end());
-        weights.self_attention.qkv_weight = store.make_tensor(
-            core::TensorShape::from_dims({q_out + 2 * kv_out, config.hidden_size}),
-            q.type,
-            packed.data(),
-            packed.size());
-    }
+    // Defer each projection upload into its final slice of the packed tensor.
+    weights.self_attention.qkv_weight = store.load_tensor(
+        source,
+        std::vector<core::BackendWeightStore::TensorPart>{
+            {prefix + ".self_attn.q_proj.weight", {q_out, config.hidden_size}},
+            {prefix + ".self_attn.k_proj.weight", {kv_out, config.hidden_size}},
+            {prefix + ".self_attn.v_proj.weight", {kv_out, config.hidden_size}},
+        },
+        storage_type);
     weights.self_attention.out_weight = store.load_tensor(
         source,
         prefix + ".self_attn.o_proj.weight",
@@ -213,31 +195,16 @@ modules::DecoderLayerWeights load_layer_weights(
         store.load_f32_tensor(source, prefix + ".post_attention_layernorm.weight", {config.hidden_size}),
         std::nullopt,
     };
-    {
-        const auto gate = source.require_tensor(
-            prefix + ".mlp.gate_proj.weight",
-            storage_type,
-            {config.intermediate_size, config.hidden_size});
-        const auto up = source.require_tensor(
-            prefix + ".mlp.up_proj.weight",
-            storage_type,
-            {config.intermediate_size, config.hidden_size});
-        if (gate.type != up.type) {
-            throw std::runtime_error("Higgs TTS packed gate/up weights require matching storage types");
-        }
-        std::vector<std::byte> packed;
-        packed.reserve(gate.bytes.size() + up.bytes.size());
-        packed.insert(packed.end(), gate.bytes.begin(), gate.bytes.end());
-        packed.insert(packed.end(), up.bytes.begin(), up.bytes.end());
-        weights.mlp.gate_up_proj = modules::LinearWeights{
-            store.make_tensor(
-                core::TensorShape::from_dims({config.intermediate_size * 2, config.hidden_size}),
-                gate.type,
-                packed.data(),
-                packed.size()),
-            std::nullopt,
-        };
-    }
+    weights.mlp.gate_up_proj = modules::LinearWeights{
+        store.load_tensor(
+            source,
+            std::vector<core::BackendWeightStore::TensorPart>{
+                {prefix + ".mlp.gate_proj.weight", {config.intermediate_size, config.hidden_size}},
+                {prefix + ".mlp.up_proj.weight", {config.intermediate_size, config.hidden_size}},
+            },
+            storage_type),
+        std::nullopt,
+    };
     weights.mlp.down_proj = {
         store.load_tensor(
             source,
