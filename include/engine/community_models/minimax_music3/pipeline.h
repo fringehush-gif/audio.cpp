@@ -8,11 +8,22 @@
 #include "engine/framework/runtime/model.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace engine::models::minimax_music3 {
 
 namespace detail {
+
+core::BackendConfig denoise_backend_config(const core::BackendConfig & primary, int device);
+bool can_overlap_chunks(bool split_devices, int64_t frames, int64_t custom_hop);
+
+struct ChunkGeometry {
+    int64_t overlap;
+    int64_t left;
+    int64_t right;
+};
+ChunkGeometry chunk_geometry(const MiniMaxMusic3Config & config, int64_t hop_frames);
 
 void append_cropped_interleaved_audio(
     runtime::AudioBuffer & destination,
@@ -32,7 +43,8 @@ public:
         assets::TensorStorageType storage_type,
         bool memory_saver,
         bool pipeline_overlap = false,
-        MiniMaxMusic3PerfOptions perf = {});
+        MiniMaxMusic3PerfOptions perf = {},
+        std::optional<int> denoise_device = std::nullopt);
     ~MiniMaxMusic3PipelineRuntime();
 
     runtime::AudioBuffer generate(const MiniMaxMusic3Request & request);

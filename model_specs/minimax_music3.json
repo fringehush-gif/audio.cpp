@@ -199,9 +199,16 @@
       {
         "name": "pipeline_overlap",
         "type": "bool",
-        "description": "Overlap AR decoding with condition/flow/vocoder work on a second backend stream. Requires mem_saver=false; mem_saver=true is an error. Long requests and nondefault chunk hops use sequential execution.",
+        "description": "Overlap AR decoding with condition, flow and vocoder work. Requires mem_saver=false. Custom chunk hops and single-device requests above 600 frames run sequentially.",
         "required": false,
         "default": false
+      },
+      {
+        "name": "denoise_device",
+        "type": "int",
+        "description": "CUDA device index for condition, flow and vocoder. Requires a distinct device and explicit CUDA. Omit to use the AR device.",
+        "required": false,
+        "min": 0
       }
     ],
     "load": []
