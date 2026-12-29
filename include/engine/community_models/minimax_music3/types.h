@@ -117,6 +117,8 @@ struct MiniMaxMusic3Request {
     // Derived internally by the pipeline from the hop; 0 keeps the config's
     // overlap_latent_length. Not a user knob.
     int64_t flow_overlap_latent_length = 0;
+    // Maximum concurrent takes during AR. Zero uses the whole ensemble.
+    int64_t ensemble_batch_size = 0;
 };
 
 }  // namespace engine::models::minimax_music3

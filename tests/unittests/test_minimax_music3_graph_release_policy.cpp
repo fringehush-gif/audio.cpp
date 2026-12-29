@@ -80,6 +80,18 @@ static_assert(std::is_constructible_v<
 }  // namespace
 
 int main() {
+    using engine::models::minimax_music3::detail::ensemble_batch_width;
+    if (ensemble_batch_width(12, 0) != 12 || ensemble_batch_width(12, 3) != 3 ||
+        ensemble_batch_width(3, 5) != 3 || ensemble_batch_width(3, 1) != 1) {
+        return 1;
+    }
+    for (int limit : {-1, 17}) {
+        try {
+            (void)ensemble_batch_width(3, limit);
+            return 1;
+        } catch (const std::invalid_argument &) {
+        }
+    }
     std::cout << "minimax_music3_graph_release_policy_test: ok\\n";
     return 0;
 }

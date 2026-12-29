@@ -62,6 +62,16 @@ duration cap: the final song can be shorter depending on prompt, lyrics, seed,
 and sampling parameters. Larger budgets also increase memory use because the AR
 and flow stages have to reserve enough room for longer generated sequences.
 
+## Bounded ensembles
+
+For example, use `--request-option ensemble_takes=12 --request-option ensemble_batch_size=3`
+to decode twelve takes in four groups. With `ensemble_prefix_frames` the master intro
+is decoded once and every group resumes its attention state with the original seed order.
+Without an intro, each group processes the prompt independently. The final group can be
+smaller. Host memory still holds generated frame data for all takes. Record the group
+size for reproducibility because different GPU batch shapes can change the audio.
+Use `--out-dir` to save every named take.
+
 ## Model
 
 | Field | Value |
@@ -98,6 +108,7 @@ and flow stages have to reserve enough room for longer generated sequences.
 | `flow_uncond_interval` | `int` | `1` | Evaluate unconditional flow CFG every N-th step, reusing the guidance delta between evaluations. Values <= 1 disable reuse and evaluate both branches every step. |
 | `flow_uncond_warmup` | `int` | `2` | Initial flow steps that evaluate both CFG branches before guidance-delta reuse; nonpositive values add no warmup. |
 | `ensemble_takes` | `int` | `1` | Independent takes in a batched AR pass using consecutive seeds; flow/vocoder decode each take. Named outputs take_01 through take_NN are emitted only when ensemble_takes > 1; otherwise only primary audio is returned. Declared range: minimum 1, maximum 16. |
+| `ensemble_batch_size` | `int` | `0` | Maximum takes per AR batch. Zero runs all takes together. Smaller groups bound decode memory and can change the sampled audio. Declared range: minimum 0, maximum 16. |
 | `ensemble_prefix_frames` | `int` | `0` | Shared intro frames before ensemble takes fork, approximately 25 frames per second. Zero disables intro locking. Declared range: minimum 0. |
 | `flow_chunk_hop_frames` | `int` | `0` | Flow chunk hop in AR frames, approximately 25 per second. Zero uses checkpoint configuration; positive values are capped at the configured chunk size. Declared range: minimum 0. |
 
