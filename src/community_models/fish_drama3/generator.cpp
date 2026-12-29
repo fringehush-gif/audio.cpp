@@ -272,6 +272,8 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
                     // A fixed adapter can change in place between offline sessions.
                     if (!tower_config.lora.empty()) io::cache_file_identity(identity, tower_config.lora / "adapter.json");
                     cache_backend_identity(identity, execution);
+                    if (const auto * secondary = backbone_->secondary_execution())
+                        cache_backend_identity(identity, *secondary);
                     const std::map<std::string, std::string> sorted_options(options.options.begin(), options.options.end());
                     for (const auto & [key, value] : sorted_options) {
                         if (key == "fish_drama3.reference_cache_dir" || key == "fish_drama3.prefill_cache_dir" ||

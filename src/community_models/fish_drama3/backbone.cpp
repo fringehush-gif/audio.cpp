@@ -1565,6 +1565,10 @@ public:
         return decode_graph_;
     }
 
+    const core::ExecutionContext * secondary_execution() const noexcept {
+        return weights_->secondary.get();
+    }
+
     void release_graphs() {
         token_embedding_.release_graph();
         forward_.release_graph();
@@ -1649,6 +1653,10 @@ std::vector<float> Drama3BackboneDecoderRuntime::lm_head(const std::vector<float
 
 std::unique_ptr<Drama3BackboneDecoderRuntime::DecodeSession> Drama3BackboneDecoderRuntime::create_decode_session(int64_t cache_steps) {
     return impl_->create_decode_session(cache_steps);
+}
+
+const core::ExecutionContext * Drama3BackboneDecoderRuntime::secondary_execution() const noexcept {
+    return impl_->secondary_execution();
 }
 
 void Drama3BackboneDecoderRuntime::release_graphs() {
