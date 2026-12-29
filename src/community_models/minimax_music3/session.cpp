@@ -163,6 +163,7 @@ runtime::ModelCliInterface minimax_music3_cli_interface() {
         {"flow_uncond_interval", "int", "Evaluate unconditional flow CFG every N-th step, reusing the guidance delta between evaluations. Values <= 1 disable reuse and evaluate both branches every step.", false, "1"},
         {"flow_uncond_warmup", "int", "Initial flow steps that evaluate both CFG branches before guidance-delta reuse; nonpositive values add no warmup.", false, "2"},
         {"ensemble_takes", "int", "Independent takes in a batched AR pass using consecutive seeds; flow/vocoder decode each take. Named outputs take_01 through take_NN are emitted only when ensemble_takes > 1; otherwise only primary audio is returned.", false, "1", "1", "16"},
+        {"ensemble_batch_size", "int", "Maximum takes per AR batch. Zero runs all takes together. Smaller groups bound decode memory and can change the sampled audio.", false, "0", "0", "16"},
         {"ensemble_prefix_frames", "int", "Intro-lock for ensembles: decode the first N frames once as a shared master trajectory (~25 frames per second), then fork the takes (take_01 continues the master exactly). 0 disables.", false, "0", "0"},
         {"flow_chunk_hop_frames", "int", "Flow chunk hop in AR frames, approximately 25 per second. Zero uses checkpoint configuration; positive values are capped at the configured chunk size.", false, "0", "0"},
     };
@@ -303,6 +304,12 @@ MiniMaxMusic3Request MiniMaxMusic3Session::parse_request(const runtime::TaskRequ
     }
     if (out.ensemble_takes < 1 || out.ensemble_takes > 16) {
         throw runtime::InvalidRequestError("MiniMax Music 3 ensemble_takes must be in [1, 16]");
+    }
+    if (const auto value = runtime::parse_i64_option(request.options, {"ensemble_batch_size"})) {
+        out.ensemble_batch_size = *value;
+    }
+    if (out.ensemble_batch_size < 0 || out.ensemble_batch_size > 16) {
+        throw runtime::InvalidRequestError("MiniMax Music 3 ensemble_batch_size must be in [0, 16]");
     }
     if (const auto value = runtime::parse_i64_option(request.options, {"ensemble_prefix_frames"})) {
         out.ensemble_prefix_frames = *value;

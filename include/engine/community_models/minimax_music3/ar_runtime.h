@@ -10,9 +10,21 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 namespace engine::models::minimax_music3 {
+
+namespace detail {
+
+inline int64_t ensemble_batch_width(int64_t takes, int64_t limit) {
+    if (takes <= 0 || limit < 0 || limit > 16) {
+        throw std::invalid_argument("invalid MiniMax Music 3 ensemble batch dimensions");
+    }
+    return limit == 0 || limit >= takes ? takes : limit;
+}
+
+}  // namespace detail
 
 class MiniMaxMusic3ArRuntime {
 public:
@@ -42,8 +54,8 @@ public:
         std::vector<float> & frame_hiddens,
         const std::function<void(int64_t rows_done)> * progress);
 
-    // Ensemble decode: K independent takes of the same prompt advance in one
-    // batched pass (global LM and depth run at batch 2K), each take sampling
+    // Ensemble decode: K independent takes of the same prompt advance in
+    // batches (global LM and depth run at two rows per active take), each take sampling
     // with its own seed. Weight reads are amortized across takes, which is
     // where the bandwidth-bound AR stage spends its time. Returns per-take
     // frame hiddens; rng_offset_blocks[i] carries take i's counter onward.

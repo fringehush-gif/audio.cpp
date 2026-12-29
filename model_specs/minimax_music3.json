@@ -105,6 +105,15 @@
         "default": 1
       },
       {
+        "name": "ensemble_batch_size",
+        "type": "int",
+        "description": "Maximum takes per AR batch. Zero runs all takes together. Smaller groups bound decode memory and can change the sampled audio.",
+        "required": false,
+        "min": 0,
+        "max": 16,
+        "default": 0
+      },
+      {
         "name": "ensemble_prefix_frames",
         "type": "int",
         "description": "Shared intro frames before ensemble takes fork, approximately 25 frames per second. Zero disables intro locking.",
