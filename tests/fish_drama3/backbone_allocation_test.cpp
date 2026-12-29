@@ -110,7 +110,7 @@ int main(int argc, char ** argv) {
                         drama::Drama3BackboneCachedDecodeGraph graph(execution, weights, config, 32, 8 * 1024 * 1024);
                     } catch (const std::runtime_error & error) {
                         const std::string expected = buffer_failure ? "failed to allocate Drama 3 backbone cached decode graph"
-                            : "cannot reserve graph activation workspace";
+                            : "cannot allocate graph activation workspace";
                         if (std::string(error.what()) != expected) throw;
                         rejected = true;
                     }
@@ -145,7 +145,7 @@ int main(int argc, char ** argv) {
                 try { head.run(std::vector<float>(16, 0.5F)); }
                 catch (const std::runtime_error & error) {
                     const std::string expected = buffer_failure ? "Cannot allocate drama3_backbone.lm_head persistent tensors"
-                        : "cannot reserve graph activation workspace";
+                        : "cannot allocate graph activation workspace";
                     if (std::string(error.what()) != expected) throw;
                     rejected = true;
                 }
@@ -165,6 +165,12 @@ int main(int argc, char ** argv) {
         engine::debug::configure_logging({true, std::nullopt});
         const auto started = std::chrono::steady_clock::now();
         auto test_backend = backend;
+        const bool dual = argc > 1 && std::string(argv[1]) == "dual-cuda";
+        if (dual) {
+            if (argc != 4) throw std::invalid_argument("expected dual-cuda PRIMARY SECONDARY");
+            test_backend.type = engine::core::BackendType::Cuda;
+            test_backend.device = std::stoi(argv[2]);
+        }
         if (argc > 1 && std::string(argv[1]) == "cuda") test_backend.type = engine::core::BackendType::Cuda;
         if (argc > 1 && std::string(argv[1]) == "vulkan") test_backend.type = engine::core::BackendType::Vulkan;
         engine::core::ExecutionContext prefill_execution(test_backend);
@@ -236,6 +242,57 @@ int main(int argc, char ** argv) {
             true, false, {}, {}, std::nullopt);
         auto source = engine::assets::open_tensor_source(gguf, "model_weights/");
         auto resident = drama::load_qwen35_weights(*source, c, prefill_execution, 4 * 1024 * 1024, engine::assets::TensorStorageType::Native);
+        const auto load = [&](const auto & split) {
+            return drama::load_qwen35_weights(*source, split, prefill_execution, 4 * 1024 * 1024,
+                engine::assets::TensorStorageType::Native);
+        };
+        const auto reject = [&](auto split) {
+            try { load(split); } catch (const std::invalid_argument &) { return; }
+            throw std::runtime_error("invalid layer split accepted");
+        };
+        auto split = c;
+        split.secondary_device = test_backend.device;
+        split.secondary_layers = 1;
+        reject(split);
+        split.secondary_device = dual ? std::stoi(argv[3]) : test_backend.device + 1;
+        split.secondary_layers = 3;
+        reject(split);
+        split.secondary_layers = 1;
+        split.moe.residency = engine::moe::Residency::Staged;
+        reject(split);
+        split.moe.residency = engine::moe::Residency::Resident;
+        split.moe.cpu_layers = {1};
+        reject(split);
+        split.moe.cpu_layers.clear();
+        if (dual) {
+            for (int layers : {1, 2}) {
+                split.secondary_layers = layers;
+                auto moved = load(split);
+                drama::Drama3BackboneCachedDecodeGraph single(prefill_execution, resident, c, 32, 8 * 1024 * 1024);
+                drama::Drama3BackboneCachedDecodeGraph pair(prefill_execution, moved, split, 32, 8 * 1024 * 1024);
+                auto check = [](const auto & a, const auto & b) {
+                    if (a.size() != b.size()) throw std::runtime_error("dual CUDA output shape mismatch");
+                    for (size_t i = 0; i < a.size(); ++i)
+                        if (!std::isfinite(a[i] - b[i]) || std::abs(a[i] - b[i]) > 1e-4F)
+                            throw std::runtime_error("dual CUDA hidden state mismatch");
+                };
+                for (int steps : {7, 1, 7}) {
+                    std::vector<float> input(steps * 256), next(256, .25F);
+                    for (size_t i = 0; i < input.size(); ++i) input[i] = std::cos(float(i) * .091F);
+                    single.reset(true);
+                    pair.reset(true);
+                    check(single.prefill_embeddings(input, steps).hidden, pair.prefill_embeddings(input, steps).hidden);
+                    const auto snapshot = pair.capture_prefill();
+                    const auto first = single.run_embedding_step(next);
+                    check(first, pair.run_embedding_step(next));
+                    pair.restore_prefill(snapshot, steps);
+                    check(first, pair.run_embedding_step(next));
+                    for (int j = 0; j < 5; ++j) check(single.run_embedding_step(next), pair.run_embedding_step(next));
+                }
+                std::cout << "dual CUDA layers=" << layers << " prefill, reset, snapshot and decode passed\n";
+            }
+            return 0;
+        }
         std::vector<std::pair<std::string, engine::core::TensorValue>> gemma_scales{
             {c.weight_prefix + ".norm.weight", *resident->final_norm.weight}};
         for (size_t index = 0; index < resident->layers.size(); ++index) {

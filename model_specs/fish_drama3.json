@@ -182,6 +182,20 @@
         "default": 64
       },
       {
+        "name": "secondary_device",
+        "type": "int",
+        "description": "CUDA index for a suffix of complete resident backbone layers. Requires secondary_layers and a distinct primary CUDA device.",
+        "required": false,
+        "min": 0
+      },
+      {
+        "name": "secondary_layers",
+        "type": "int",
+        "description": "Number of final backbone layers on secondary_device. Must not overlap CPU expert layers or use disk experts.",
+        "required": false,
+        "min": 1
+      },
+      {
         "name": "perf_mode",
         "type": "enum",
         "description": "AR decode preset. cuda_perf enables fused MoE, 256-row attention buckets and device sampling. F16 KV storage, codec batching/overlap and prefill-cache defaults remain unchanged in both modes. Explicit session options override the preset.",

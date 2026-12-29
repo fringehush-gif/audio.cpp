@@ -79,6 +79,7 @@ struct Drama3BackboneLayerWeights {
     modules::GatedFeedForwardWeights shared;
     modules::LinearWeights shared_gate;
     moe::LayerId expert;
+    bool secondary = false;
 };
 
 struct Drama3BackboneWeights {
@@ -97,6 +98,10 @@ struct Drama3BackboneWeights {
 
     modules::GatedDeltaNetModule delta_net;
     modules::GatedFeedForwardConfig shared_config;
+    // Graphs borrow the backends and weight stores. Destroy the engines first.
+    std::unique_ptr<core::ExecutionContext> secondary, fallback;
+    std::unique_ptr<core::BackendWeightStore> secondary_store;
+    std::unique_ptr<moe::MoeEngine> secondary_experts;
     std::shared_ptr<core::BackendWeightStore> store;
     std::unique_ptr<moe::MoeEngine> experts;
     core::TensorValue token_embedding;
@@ -193,6 +198,28 @@ std::shared_ptr<Drama3BackboneWeights> load_qwen35_weights(
     const auto & c = config;
     weights->experts = std::make_unique<moe::MoeEngine>(execution, *weights->store, source,
         c.moe, "drama3_backbone.host_experts", weight_context_bytes);
+    if (c.secondary_layers || c.secondary_device != -1) {
+        if (execution.backend_type() != core::BackendType::Cuda || c.secondary_device < 0 ||
+            c.secondary_device == execution.config().device || c.secondary_layers <= 0 ||
+            c.secondary_layers > c.layers || c.moe.residency != moe::Residency::Resident ||
+            std::any_of(c.moe.cpu_layers.begin(), c.moe.cpu_layers.end(),
+                [&](size_t i) { return i >= static_cast<size_t>(c.layers - c.secondary_layers); }))
+            throw std::invalid_argument("Drama 3 layer split requires distinct CUDA devices and disjoint resident layers");
+        auto backend = execution.config();
+        backend.device = c.secondary_device;
+        weights->secondary = std::make_unique<core::ExecutionContext>(backend);
+        // ggml requires a last CPU backend. CPU expert layers supply one themselves.
+        if (c.moe.cpu_layers.empty())
+            weights->fallback = std::make_unique<core::ExecutionContext>(core::BackendConfig{});
+        weights->secondary_store = std::make_unique<core::BackendWeightStore>(
+            weights->secondary->backend(), backend.type, "drama3_backbone.secondary", weight_context_bytes);
+        auto local = c.moe;
+        local.cpu_layers.clear();
+        weights->secondary_experts = std::make_unique<moe::MoeEngine>(*weights->secondary,
+            *weights->secondary_store, source, local, "drama3_backbone.secondary_experts", weight_context_bytes);
+        debug::trace_log_scalar("drama3.secondary_device", backend.device);
+        debug::trace_log_scalar("drama3.secondary_layers", c.secondary_layers);
+    }
     const std::string & root = c.weight_prefix;
     weights->token_embedding = weights->store->load_tensor(
         source,
@@ -203,27 +230,30 @@ std::shared_ptr<Drama3BackboneWeights> load_qwen35_weights(
     for (int64_t layer = 0; layer < c.layers; ++layer) {
         const std::string prefix = root + ".layers." + std::to_string(layer);
         Drama3BackboneLayerWeights out;
+        out.secondary = layer >= c.layers - c.secondary_layers;
+        auto & store = out.secondary ? *weights->secondary_store : *weights->store;
+        auto & experts = out.secondary ? *weights->secondary_experts : *weights->experts;
         out.full_attention = c.full_attention_interval > 0 && ((layer + 1) % c.full_attention_interval) == 0;
         // Gemma scales are constant: fold the F32 offset once, not on every graph replay.
         for (const auto & entry : {std::make_pair(".input_layernorm", &out.input_norm),
                                   std::make_pair(".post_attention_layernorm", &out.post_norm)}) {
             auto scale = source.require_f32(prefix + entry.first + ".weight", {c.hidden_size});
             for (auto & value : scale) value += 1.0F;
-            entry.second->weight = weights->store->make_f32(core::TensorShape::from_dims({c.hidden_size}), std::move(scale));
+            entry.second->weight = store.make_f32(core::TensorShape::from_dims({c.hidden_size}), std::move(scale));
         }
         if (out.full_attention) {
-            out.full = load_full_attention(*weights->store, source, prefix + ".self_attn", c, storage_type);
+            out.full = load_full_attention(store, source, prefix + ".self_attn", c, storage_type);
         } else {
-            out.linear = load_linear_attention(*weights->store, source, prefix + ".linear_attn", c, storage_type);
+            out.linear = load_linear_attention(store, source, prefix + ".linear_attn", c, storage_type);
         }
         auto & shared = out.shared;
-        shared.gate_proj = binding::linear_from_source(*weights->store, source, prefix + ".mlp.shared_expert.gate_proj", storage_type, c.intermediate_size, c.hidden_size, false);
-        shared.up_proj = binding::linear_from_source(*weights->store, source, prefix + ".mlp.shared_expert.up_proj", storage_type, c.intermediate_size, c.hidden_size, false);
-        shared.down_proj = binding::linear_from_source(*weights->store, source, prefix + ".mlp.shared_expert.down_proj", storage_type, c.hidden_size, c.intermediate_size, false);
+        shared.gate_proj = binding::linear_from_source(store, source, prefix + ".mlp.shared_expert.gate_proj", storage_type, c.intermediate_size, c.hidden_size, false);
+        shared.up_proj = binding::linear_from_source(store, source, prefix + ".mlp.shared_expert.up_proj", storage_type, c.intermediate_size, c.hidden_size, false);
+        shared.down_proj = binding::linear_from_source(store, source, prefix + ".mlp.shared_expert.down_proj", storage_type, c.hidden_size, c.intermediate_size, false);
         const int64_t layer_experts = c.experts_per_layer.empty() ? c.experts : c.experts_per_layer[static_cast<size_t>(layer)];
         moe::LayerBindings expert_bindings;
-        expert_bindings.router = weights->store->load_tensor(source, prefix + ".mlp.gate.weight", storage_type, {layer_experts, c.hidden_size});
-        out.shared_gate.weight = weights->store->load_tensor(source, prefix + ".mlp.shared_expert_gate.weight", storage_type, {1, c.hidden_size});
+        expert_bindings.router = store.load_tensor(source, prefix + ".mlp.gate.weight", storage_type, {layer_experts, c.hidden_size});
+        out.shared_gate.weight = store.load_tensor(source, prefix + ".mlp.shared_expert_gate.weight", storage_type, {1, c.hidden_size});
         const auto bank = prefix + ".mlp.experts.";
         expert_bindings.experts = {
             {bank + "gate_proj.weight", "model_weights/" + bank + "gate_proj.weight",
@@ -238,8 +268,8 @@ std::shared_ptr<Drama3BackboneWeights> load_qwen35_weights(
         expert_bindings.experts[2].role = moe::ProjectionRole::Down;
         moe::LayerMath math;
         math.routing.experts = layer_experts; math.routing.selected = c.experts_per_token;
-        math.routing.contiguous_ids = weights->experts->staged();
-        out.expert = weights->experts->register_layer(std::move(expert_bindings), math);
+        math.routing.contiguous_ids = experts.staged();
+        out.expert = experts.register_layer(std::move(expert_bindings), math);
         weights->layers.push_back(std::move(out));
     }
     auto final_scale = source.require_f32(root + ".norm.weight", {c.hidden_size});
@@ -259,6 +289,10 @@ std::shared_ptr<Drama3BackboneWeights> load_qwen35_weights(
     }
     weights->store->upload();
     weights->experts->finalize_weights();
+    if (weights->secondary) {
+        weights->secondary_store->upload();
+        weights->secondary_experts->finalize_weights();
+    }
     return weights;
 }
 
@@ -317,6 +351,31 @@ core::TensorValue shared_expert(core::ModuleBuildContext & ctx, const core::Tens
     return modules::MulModule{true}.build(ctx, shared, gate);
 }
 
+// A persistent input already has a buffer on the primary device. Expose a
+// graph edge for cross-device uses so the scheduler can insert its own copy
+// without binding an operation on the suffix directly to that buffer.
+ggml_tensor * shared_input(core::ModuleBuildContext & ctx, ggml_tensor * input, bool split) {
+    if (!split) return input;
+    return ggml_view_4d(ctx.ggml, input, input->ne[0], input->ne[1], input->ne[2], input->ne[3],
+        input->nb[1], input->nb[2], input->nb[3], 0);
+}
+
+// Materialize a layer boundary before assigning the suffix. Views must follow
+// their backing storage, including masks and cache aliases shared across layers.
+void finish_layer(moe::MoePreparedGraph & owner, const Drama3BackboneWeights & weights,
+    const Drama3BackboneLayerWeights & layer, int first_node, ggml_tensor * output) {
+    auto * graph = owner.graph();
+    ggml_build_forward_expand(graph, output);
+    if (!layer.secondary) return;
+    if (weights.fallback) owner.require_backend(weights.fallback->backend());
+    std::vector<ggml_tensor *> nodes;
+    for (int i = first_node; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * node = ggml_graph_node(graph, i);
+        if (!node->view_src) nodes.push_back(node);
+    }
+    owner.place_nodes(nodes, weights.secondary->backend());
+}
+
 core::TensorValue mlp(core::ModuleBuildContext & ctx, const core::TensorValue & x,
     const Drama3BackboneLayerWeights & layer, const Drama3BackboneDecoderConfig & config,
     moe::MoePreparedGraph & graph, const Drama3BackboneWeights & weights, bool fused = false) {
@@ -325,7 +384,8 @@ core::TensorValue mlp(core::ModuleBuildContext & ctx, const core::TensorValue & 
     auto shared = shared_expert(ctx, x, layer, shared_config);
     const int64_t steps = ggml_nelements(x.tensor) / config.hidden_size;
     auto * hidden = ggml_reshape_2d(ctx.ggml, x.tensor, config.hidden_size, steps);
-    auto * routed = weights.experts->build(graph, layer.expert, hidden, nullptr,
+    auto & experts = layer.secondary ? *weights.secondary_experts : *weights.experts;
+    auto * routed = experts.build(graph, layer.expert, hidden, nullptr,
         fused ? moe::ExpertLowering::FusedSwiGlu : moe::ExpertLowering::Default);
     auto * output = ggml_add(ctx.ggml, routed, ggml_reshape_2d(ctx.ggml, shared.tensor, config.hidden_size, steps));
     if (config.round_bf16_activations) output = ggml_round_bf16(ctx.ggml, output);
@@ -613,7 +673,13 @@ private:
             core::TensorShape::from_dims({1, 1, steps, steps}),
             GGML_TYPE_F16);
         state_inputs_.clear();
+        if (weights_->secondary) {
+            x.tensor = shared_input(ctx, x.tensor, true);
+            positions.tensor = shared_input(ctx, positions.tensor, true);
+            attention_mask.tensor = shared_input(ctx, attention_mask.tensor, true);
+        }
         for (const auto & layer : weights_->layers) {
+            const int first_node = weights_->secondary ? ggml_graph_n_nodes(candidate->graph()) : 0;
             auto residual = x;
             auto h = modules::RMSNormModule({config_.hidden_size, config_.rms_norm_eps, true, false}).build(ctx, x, layer.input_norm);
             h = round_activation(ctx, h, config_);
@@ -630,6 +696,7 @@ private:
                     }));
                 state_inputs_.push_back(state.tensor);
                 ggml_set_input(state.tensor);
+                state.tensor = shared_input(ctx, state.tensor, layer.secondary);
                 h = weights_->delta_net.build(ctx, h, state, *layer.linear).output;
             }
             x = modules::AddModule{}.build(ctx, residual, h);
@@ -640,6 +707,7 @@ private:
             h = mlp(ctx, h, layer, config_, *candidate, *weights_);
             x = modules::AddModule{}.build(ctx, residual, h);
             x = round_activation(ctx, x, config_);
+            if (weights_->secondary) finish_layer(*candidate, *weights_, layer, first_node, x.tensor);
         }
         x = modules::RMSNormModule({config_.hidden_size, config_.rms_norm_eps, true, false}).build(ctx, x, weights_->final_norm);
         x = round_activation(ctx, x, config_);
@@ -1013,30 +1081,40 @@ public:
         const int64_t key_dim = config_.linear_key_head_dim * config_.linear_num_key_heads;
         const int64_t value_dim = config_.linear_value_head_dim * config_.linear_num_value_heads;
         const int64_t conv_dim = key_dim * 2 + value_dim;
+        if (weights_->secondary) {
+            secondary_ctx_.reset(ggml_init(persistent_params));
+            if (!secondary_ctx_) throw std::runtime_error("failed to create Drama 3 secondary state context");
+        }
         for (const auto & layer : weights_->layers) {
+            auto state_ctx = persistent;
+            if (layer.secondary) state_ctx.ggml = secondary_ctx_.get();
             if (layer.full_attention) {
                 auto key_cache = core::make_tensor(
-                    persistent,
+                    state_ctx,
                     config_.kv_cache_type,
                     core::TensorShape::from_dims({1, cache_steps_, config_.kv_heads, config_.head_dim}));
                 auto value_cache = core::make_tensor(
-                    persistent,
+                    state_ctx,
                     config_.kv_cache_type,
                     core::TensorShape::from_dims({1, cache_steps_, config_.kv_heads, config_.head_dim}));
                 full_key_caches_.push_back(key_cache.tensor);
                 full_value_caches_.push_back(value_cache.tensor);
             } else {
                 auto conv_tail = core::make_tensor(
-                    persistent,
+                    state_ctx,
                     GGML_TYPE_F32,
                     core::TensorShape::from_dims({1, conv_dim, config_.linear_conv_kernel_dim - 1}));
                 auto recurrent_state = core::make_tensor(
-                    persistent,
+                    state_ctx,
                     GGML_TYPE_F32,
                     core::TensorShape::from_dims({1, 1, state_values}));
                 linear_conv_tails_.push_back(conv_tail.tensor);
                 linear_recurrent_states_.push_back(recurrent_state.tensor);
             }
+        }
+        if (secondary_ctx_) {
+            secondary_buffer_.reset(ggml_backend_alloc_ctx_tensors(secondary_ctx_.get(), weights_->secondary->backend()));
+            if (!secondary_buffer_) throw std::runtime_error("failed to allocate Drama 3 secondary state");
         }
         buffer_.reset(ggml_backend_alloc_ctx_tensors(persistent_ctx_.get(), execution_.backend()));
         if (buffer_ == nullptr) throw std::runtime_error("failed to allocate Drama 3 backbone cached decode graph");
@@ -1059,7 +1137,14 @@ public:
         auto attention_mask = core::wrap_tensor(mask, core::TensorShape::from_dims({1, 1, 1, steps}), GGML_TYPE_F16);
         size_t full_index = 0;
         size_t linear_index = 0;
+        if (weights_->secondary) {
+            x.tensor = shared_input(ctx, x.tensor, true);
+            positions.tensor = shared_input(ctx, positions.tensor, true);
+            attention_mask.tensor = shared_input(ctx, attention_mask.tensor, true);
+            cache_slot.tensor = shared_input(ctx, cache_slot.tensor, true);
+        }
         for (const auto & layer : weights_->layers) {
+            const int first_node = weights_->secondary ? ggml_graph_n_nodes(owner.graph()) : 0;
             auto residual = x;
             auto h = modules::RMSNormModule({config_.hidden_size, config_.rms_norm_eps, true, false}).build(ctx, x, layer.input_norm);
             h = round_activation(ctx, h, config_);
@@ -1089,6 +1174,7 @@ public:
             h = mlp(ctx, h, layer, config_, owner, *weights_, config_.fused_moe);
             x = modules::AddModule{}.build(ctx, residual, h);
             x = round_activation(ctx, x, config_);
+            if (weights_->secondary) finish_layer(owner, *weights_, layer, first_node, x.tensor);
         }
         x = modules::RMSNormModule({config_.hidden_size, config_.rms_norm_eps, true, false}).build(ctx, x, weights_->final_norm);
         x = round_activation(ctx, x, config_);
@@ -1111,11 +1197,15 @@ public:
 
     void reset(bool invalidate_experts = false) {
         valid_steps_ = 0;
-        if (invalidate_experts) weights_->experts->begin_generation();
+        if (invalidate_experts) {
+            weights_->experts->begin_generation();
+            if (weights_->secondary_experts) weights_->secondary_experts->begin_generation();
+        }
         // Masked attention can still multiply a zero probability by a cached
         // value. Initialize KV as well as recurrent state to avoid NaNs from
         // uninitialized storage on the first request.
         ggml_backend_buffer_clear(buffer_.get(), 0);
+        if (secondary_buffer_) ggml_backend_buffer_clear(secondary_buffer_.get(), 0);
     }
 
     int64_t valid_steps() const noexcept {
@@ -1302,7 +1392,14 @@ private:
         const int64_t linear_count = static_cast<int64_t>(linear_recurrent_states_.size());
         int64_t full_index = 0;
         int64_t linear_index = 0;
+        if (weights_->secondary) {
+            x.tensor = shared_input(ctx, x.tensor, true);
+            positions.tensor = shared_input(ctx, positions.tensor, true);
+            attention_mask.tensor = shared_input(ctx, attention_mask.tensor, true);
+        }
+        auto * zero = shared_input(ctx, prefill_zero_state_, weights_->secondary && !prefix);
         for (const auto & layer : weights_->layers) {
+            const int first_node = weights_->secondary ? ggml_graph_n_nodes(prefill.prepared->graph()) : 0;
             auto residual = x;
             auto h = modules::RMSNormModule({config_.hidden_size, config_.rms_norm_eps, true, false}).build(ctx, x, layer.input_norm);
             h = round_activation(ctx, h, config_);
@@ -1332,7 +1429,7 @@ private:
                     throw std::runtime_error("Drama 3 backbone linear-attention state count mismatch");
                 }
                 const auto index = static_cast<size_t>(linear_index);
-                auto state = core::wrap_tensor(prefix ? linear_recurrent_states_[index] : prefill_zero_state_,
+                auto state = core::wrap_tensor(prefix ? linear_recurrent_states_[index] : zero,
                     core::TensorShape::from_dims({1, 1, state_values}));
                 const auto tail = prefix ? core::wrap_tensor(linear_conv_tails_[index],
                     core::TensorShape::from_dims({1, linear_conv_tails_[index]->ne[1], config_.linear_conv_kernel_dim - 1}))
@@ -1355,6 +1452,7 @@ private:
             h = mlp(ctx, h, layer, config_, *prefill.prepared, *weights_);
             x = modules::AddModule{}.build(ctx, residual, h);
             x = round_activation(ctx, x, config_);
+            if (weights_->secondary) finish_layer(*prefill.prepared, *weights_, layer, first_node, x.tensor);
         }
         if (full_index != full_count || linear_index != linear_count) {
             throw std::runtime_error("Drama 3 backbone prefill cache/state count mismatch");
@@ -1402,11 +1500,11 @@ private:
     int64_t cache_steps_ = 0;
     int64_t valid_steps_ = 0;
     size_t graph_arena_bytes_ = 0;
-    std::unique_ptr<ggml_context, GgmlContextDeleter> persistent_ctx_;
+    std::unique_ptr<ggml_context, GgmlContextDeleter> persistent_ctx_, secondary_ctx_;
     // Also owns the buffer when construction fails. Destroy the allocator first,
     // while its graph, tensors, and persistent buffer are still alive.
     std::unique_ptr<std::remove_pointer_t<ggml_backend_buffer_t>, decltype(&ggml_backend_buffer_free)>
-        buffer_{nullptr, ggml_backend_buffer_free};
+        buffer_{nullptr, ggml_backend_buffer_free}, secondary_buffer_{nullptr, ggml_backend_buffer_free};
     std::unique_ptr<moe::MoePreparedGraph> decode_prepared_;
     std::vector<std::unique_ptr<DecodeBucket>> decode_buckets_;
     ggml_tensor * input_ = nullptr;
@@ -1465,6 +1563,10 @@ public:
         }
         decode_graph_.reset();
         return decode_graph_;
+    }
+
+    const core::ExecutionContext * secondary_execution() const noexcept {
+        return weights_->secondary.get();
     }
 
     void release_graphs() {
@@ -1551,6 +1653,10 @@ std::vector<float> Drama3BackboneDecoderRuntime::lm_head(const std::vector<float
 
 std::unique_ptr<Drama3BackboneDecoderRuntime::DecodeSession> Drama3BackboneDecoderRuntime::create_decode_session(int64_t cache_steps) {
     return impl_->create_decode_session(cache_steps);
+}
+
+const core::ExecutionContext * Drama3BackboneDecoderRuntime::secondary_execution() const noexcept {
+    return impl_->secondary_execution();
 }
 
 void Drama3BackboneDecoderRuntime::release_graphs() {

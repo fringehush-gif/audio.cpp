@@ -2,6 +2,7 @@
 #include "engine/community_models/fish_drama3/generator.h"
 #include "engine/framework/io/cache_key.h"
 #include "prefill_cache.h"
+#include <limits>
 
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/runtime/errors.h"
@@ -190,6 +191,15 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
     moe_defaults.cpu_layers = {0, 1, 2, 3};
     backbone_config.moe = runtime::resolve_moe_options(options.options, "fish_drama3",
         std::move(moe_defaults), static_cast<size_t>(backbone_config.layers));
+    const auto secondary_device = runtime::parse_i64_option(options.options, {"fish_drama3.secondary_device"});
+    const auto secondary_layers = runtime::parse_i64_option(options.options, {"fish_drama3.secondary_layers"});
+    if (secondary_device || secondary_layers) {
+        if (!secondary_device || *secondary_device < 0 || *secondary_device > std::numeric_limits<int>::max() ||
+            !secondary_layers || *secondary_layers <= 0)
+            throw std::invalid_argument("Drama 3 requires secondary_device and a positive secondary_layers count");
+        backbone_config.secondary_device = static_cast<int>(*secondary_device);
+        backbone_config.secondary_layers = *secondary_layers;
+    }
     if (backbone_config.moe.pin_host_weights &&
         backbone_config.moe.residency != moe::Residency::Staged)
         throw std::runtime_error("fish_drama3.pin_experts requires fish_drama3.disk_experts=true");
@@ -262,6 +272,8 @@ Drama3Generator::Drama3Generator(std::shared_ptr<const Drama3Assets> assets,
                     // A fixed adapter can change in place between offline sessions.
                     if (!tower_config.lora.empty()) io::cache_file_identity(identity, tower_config.lora / "adapter.json");
                     cache_backend_identity(identity, execution);
+                    if (const auto * secondary = backbone_->secondary_execution())
+                        cache_backend_identity(identity, *secondary);
                     const std::map<std::string, std::string> sorted_options(options.options.begin(), options.options.end());
                     for (const auto & [key, value] : sorted_options) {
                         if (key == "fish_drama3.reference_cache_dir" || key == "fish_drama3.prefill_cache_dir" ||

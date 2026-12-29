@@ -50,6 +50,9 @@ struct Drama3BackboneDecoderConfig {
     moe::EngineConfig moe{moe::Residency::Resident, false, 32, 1, {}, {}};
     size_t prefill_cache_bytes = 256u * 1024u * 1024u;
     bool profile_prefill_cache = false;
+    // Keep a contiguous suffix of complete resident layers and their state on another CUDA device.
+    int secondary_device = -1;
+    int64_t secondary_layers = 0;
 };
 
 struct Drama3BackboneDecoderForwardResult {
@@ -74,6 +77,8 @@ public:
     std::vector<float> token_embedding(const std::vector<int32_t> & token_ids);
     Drama3BackboneDecoderForwardResult forward_embeddings(const std::vector<float> & embeddings, int64_t steps);
     std::vector<float> lm_head(const std::vector<float> & hidden);
+    // Borrowed for persisted prefill identity, null for a single-device backbone.
+    const core::ExecutionContext * secondary_execution() const noexcept;
     void release_prefill_graphs();
     void release_graphs();
 
