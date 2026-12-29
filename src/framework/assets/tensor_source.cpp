@@ -290,6 +290,22 @@ std::vector<std::byte> quantize_f32_rows(
     return bytes;
 }
 
+// Only standard CPU and CUDA buffers are verified here. Repacked CPU weights and
+// split CUDA buffers, for example, require one write of the entire tensor.
+bool supports_row_upload(const ggml_tensor * tensor) {
+    if (!tensor) return false;
+    auto * buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buffer) return false;
+    auto * type = ggml_backend_buffer_get_type(buffer);
+    if (!type) return false;
+    if (type == ggml_backend_cpu_buffer_type()) return true;
+    auto * device = ggml_backend_buft_get_device(type);
+    if (!device || type != ggml_backend_dev_buffer_type(device)) return false;
+    auto * reg = ggml_backend_dev_backend_reg(device);
+    const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return name && std::strcmp(name, "CUDA") == 0;
+}
+
 void set_tensor_bytes(ggml_tensor * tensor, const void * data, size_t bytes, std::string_view name) {
     if (tensor == nullptr) {
         throw std::runtime_error("cannot upload to a null backend tensor: " + std::string(name));
@@ -943,6 +959,14 @@ public:
         const auto shape = shape_from_dims(expected_shape);
         const ggml_type type = ggml_type_for_tensor_storage(resolve_tensor_storage_type(*this, name, storage_type));
         auto lock = lock_storage();
+        // Keep enough rows for parallel quantization, but avoid a full F32 copy of large tables.
+        constexpr int64_t slab_elements = 32 * kQuantizeChunkElements;
+        if (shape.rank >= 2 && shape.num_elements() > slab_elements && ggml_is_quantized(type) &&
+            (info.type == GGML_TYPE_F32 || info.type == GGML_TYPE_F16 || info.type == GGML_TYPE_BF16) &&
+            supports_row_upload(tensor)) {
+            upload_quantized_rows(tensor, info, shape, type, slab_elements);
+            return;
+        }
         std::vector<std::byte> raw_bytes;
         {
             // set_tensor_bytes completes the upload synchronously. Release the
@@ -1006,13 +1030,51 @@ private:
         return infos_[it->second];
     }
 
+    // Called with storage locked. Slabs never split a quantization block or change row width.
+    void upload_quantized_rows(ggml_tensor * tensor, const GgufTensorInfo & info,
+                               const core::TensorShape & shape, ggml_type type, int64_t slab_elements) const {
+        const int64_t cols = shape.last_dim();
+        const int64_t rows = shape.prefix_elements();
+        if (cols <= 0 || rows <= 0 || cols % ggml_blck_size(type) != 0) {
+            throw std::runtime_error("invalid quantized tensor shape: " + info.logical_name);
+        }
+        const size_t input_stride = ggml_row_size(info.type, cols);
+        const size_t output_stride = ggml_row_size(type, cols);
+        if (!tensor || tensor->type != type ||
+            info.byte_size / input_stride != static_cast<size_t>(rows) || info.byte_size % input_stride ||
+            ggml_nbytes(tensor) / output_stride != static_cast<size_t>(rows) || ggml_nbytes(tensor) % output_stride) {
+            throw std::runtime_error("invalid GGUF conversion size: " + info.logical_name);
+        }
+        const int64_t rows_per_slab = std::max<int64_t>(1, slab_elements / cols);
+        for (int64_t first = 0; first < rows;) {
+            const int64_t count = std::min(rows - first, rows_per_slab);
+            const auto part = core::TensorShape::from_dims({count, cols});
+            std::vector<std::byte> raw;
+            {
+                const auto view = require_data_range(info, first * input_stride, count * input_stride);
+                raw.assign(view.data(), view.data() + view.size());
+            }
+            const auto values = decode_tensor_data_f32(info.logical_name, TensorData{part, info.type, std::move(raw)});
+            const auto bytes = quantize_f32_rows(info.logical_name, values, part, type);
+            // The quantized bytes remain live through the synchronous upload.
+            ggml_backend_tensor_set(tensor, bytes.data(), first * output_stride, bytes.size());
+            first += count;
+        }
+    }
+
     engine::io::BinaryRangeFile::View require_data_range(const GgufTensorInfo & info) const {
+        return require_data_range(info, 0, info.byte_size);
+    }
+
+    engine::io::BinaryRangeFile::View require_data_range(
+        const GgufTensorInfo & info, size_t offset, size_t length) const {
         if (!storage_) storage_.emplace(source_path_, mapping_);
         if (data_begin_ > storage_->size() || info.data_offset > storage_->size() - data_begin_ ||
-            info.byte_size > storage_->size() - data_begin_ - info.data_offset) {
+            info.byte_size > storage_->size() - data_begin_ - info.data_offset ||
+            offset > info.byte_size || length > info.byte_size - offset) {
             throw std::runtime_error("GGUF tensor data range is out of bounds: " + info.logical_name);
         }
-        return {*storage_, data_begin_ + info.data_offset, info.byte_size};
+        return {*storage_, data_begin_ + info.data_offset + offset, length};
     }
 
     std::filesystem::path source_path_;

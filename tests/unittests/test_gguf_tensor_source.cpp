@@ -858,6 +858,49 @@ void test_weight_adapter_conversion() {
     std::filesystem::remove_all(root);
 }
 
+void test_large_gguf_quantized_upload() {
+    using namespace engine;
+    const auto root = std::filesystem::temp_directory_path() /
+        ("audiocpp_gguf_row_upload_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root);
+    const auto input = root / "weights.safetensors";
+    const auto path = root / "model.gguf";
+    // Cross the slab boundary with a short tail. Adjacent rows must be distinguishable.
+    constexpr int64_t rows = 131075;
+    constexpr int64_t cols = 256;
+    {
+        std::vector<ggml_bf16_t> values(rows * cols);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = ggml_fp32_to_bf16((static_cast<float>(i % 1021) - 510) / 137);
+        }
+        io::write_safetensors_file(input, {
+            {"projection.weight", "BF16", {rows, cols}, bytes_for(values)},
+            {"prefix.weight", "F32", {1, cols}, bytes_for(std::vector<float>(cols, 0.25F))},
+        });
+    }
+    assets::convert_tensor_source_to_gguf(input, path, assets::TensorStorageType::BF16, false, false);
+    {
+        const auto source = assets::open_tensor_source(path);
+        core::BackendConfig config;
+        config.type = core::BackendType::Cpu;
+        core::ExecutionContext execution(config);
+        const auto type = assets::TensorStorageType::Q8_0;
+        auto expected = source->require_tensor("prefix.weight", type, {1, cols}).bytes;
+        const auto body = source->require_tensor("projection.weight", type, {rows, cols}).bytes;
+        expected.insert(expected.end(), body.begin(), body.end());
+        source->release_storage();
+        core::BackendWeightStore store(execution.backend(), config.type, "test.rows", 1024 * 1024);
+        const std::vector<core::BackendWeightStore::TensorPart> parts{
+            {"prefix.weight", {1, cols}}, {"projection.weight", {rows, cols}}};
+        const auto packed = store.load_tensor(*source, parts, type);
+        store.upload();
+        std::vector<std::byte> actual(ggml_nbytes(packed.tensor));
+        ggml_backend_tensor_get(packed.tensor, actual.data(), 0, actual.size());
+        test::require(actual == expected, "large quantized GGUF view must match whole-tensor conversion");
+    }
+    std::filesystem::remove_all(root);
+}
+
 void test_deferred_packed_weights() {
     using namespace engine;
     const auto root = std::filesystem::temp_directory_path() / "audiocpp_deferred_packed_test";
@@ -1023,6 +1066,7 @@ int main() {
         test_malformed_embedded_sidecars_are_rejected_by_the_name_reader();
         test_scoped_gguf_metadata_cache();
         test_weight_adapter_conversion();
+        test_large_gguf_quantized_upload();
         test_deferred_packed_weights();
         test_weight_norm_folded_source_uses_direct_backend_upload();
     } catch (const std::exception & error) {
