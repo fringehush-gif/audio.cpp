@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -59,6 +60,17 @@ int64_t predicted_condition_frames(const MiniMaxMusic3Config & config, int64_t i
         static_cast<double>(config.condition.output_hop_length));
 }
 
+// One request-local snapshot at the last complete shared window. The PCM
+// stays in the first take, whose storage is stable throughout the ensemble.
+struct IntroCheckpoint {
+    size_t chunks = 0;
+    uint64_t next_offset = 0;
+    std::vector<float> latent;
+    std::vector<float> condition;
+    size_t samples = 0;
+    const runtime::AudioBuffer * audio = nullptr;
+};
+
 struct DenoisedChunk {
     std::vector<float> latents;
     int64_t latent_frames = 0;
@@ -83,6 +95,40 @@ void detail::append_cropped_interleaved_audio(
         destination.samples.end(),
         chunk.samples.begin() + static_cast<std::ptrdiff_t>(start * chunk.channels),
         chunk.samples.begin() + static_cast<std::ptrdiff_t>(end * chunk.channels));
+}
+
+size_t detail::shared_intro_chunks(
+    const MiniMaxMusic3Config & config,
+    const MiniMaxMusic3Request & request,
+    IntroTake first,
+    IntroTake candidate) {
+    // Flow noise starts at the counter left by AR. Intro locking alone
+    // guarantees neither this counter nor bit-identical condition inputs.
+    if (request.ensemble_prefix_frames <= 0 || first.seed != candidate.seed ||
+        first.offset != candidate.offset || first.hiddens.size() != candidate.hiddens.size()) {
+        return 0;
+    }
+    const int64_t width = config.condition.condition_layers * config.qwen.hidden_size;
+    const int64_t hop = effective_chunk_hop(config, request);
+    if (width <= 0 || hop <= 0 || first.hiddens.empty() || first.hiddens.size() % width != 0) {
+        return 0;
+    }
+    const int64_t frames = static_cast<int64_t>(first.hiddens.size() / width);
+    const auto starts = chunk_starts(frames, config, hop);
+    // The final window has a different right crop. Always render it locally.
+    const int64_t last_start = std::min(frames, request.ensemble_prefix_frames) - config.chunk_frames;
+    size_t count = 0;
+    while (count + 1 < starts.size() && starts[count] <= last_start) {
+        ++count;
+    }
+    if (count != 0 && &first.hiddens != &candidate.hiddens) {
+        const auto end = starts[count - 1] + config.chunk_frames;
+        const auto bytes = static_cast<size_t>(end * width) * sizeof(float);
+        if (std::memcmp(first.hiddens.data(), candidate.hiddens.data(), bytes) != 0) {
+            return 0;
+        }
+    }
+    return count;
 }
 
 struct MiniMaxMusic3PipelineRuntime::Impl {
@@ -215,6 +261,8 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
             assets->config.condition.condition_layers * assets->config.qwen.hidden_size;
         std::vector<runtime::AudioBuffer> out;
         out.reserve(static_cast<size_t>(takes));
+        IntroCheckpoint intro;
+        size_t reused_chunks = 0;
         for (int64_t take = 0; take < takes; ++take) {
             const auto & frame_hiddens = take_hiddens[static_cast<size_t>(take)];
             const int64_t generated_frames =
@@ -232,9 +280,24 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
             take_request.seed = request.ensemble_prefix_frames > 0
                 ? take_seeds[0]
                 : take_seeds[static_cast<size_t>(take)];
+            const auto offset = rng_offsets[static_cast<size_t>(take)];
+            const auto chunks = detail::shared_intro_chunks(
+                assets->config, request,
+                {take_hiddens.front(), take_seeds.front(), rng_offsets.front()},
+                {frame_hiddens, take_request.seed, offset});
+            if (take == 0) {
+                intro.chunks = chunks;
+            } else {
+                reused_chunks += chunks;
+            }
             out.push_back(denoise_and_vocode(
-                frame_hiddens, generated_frames, take_request, rng_offsets[static_cast<size_t>(take)]));
+                frame_hiddens, generated_frames, chunks ? &intro : nullptr, take_request, offset));
+            if (take == 0) {
+                intro.audio = &out.front();
+            }
         }
+        engine::debug::timing_log_scalar(
+            "minimax_music3.pipeline.reused_intro_chunks", static_cast<double>(reused_chunks));
         return out;
     }
 
@@ -257,12 +320,13 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         if (generated_frames <= 0) {
             throw std::runtime_error("MiniMax Music 3 AR produced no frames");
         }
-        return denoise_and_vocode(frame_hiddens, generated_frames, request, rng_offset_blocks);
+        return denoise_and_vocode(frame_hiddens, generated_frames, nullptr, request, rng_offset_blocks);
     }
 
     runtime::AudioBuffer denoise_and_vocode(
         const std::vector<float> & frame_hiddens,
         int64_t generated_frames,
+        IntroCheckpoint * intro,
         const MiniMaxMusic3Request & caller_request,
         uint64_t rng_offset_blocks) {
         const int64_t hidden_frame_width =
@@ -279,15 +343,24 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         MiniMaxMusic3Request request = caller_request;
         request.flow_overlap_latent_length = overlap_latents;
         std::vector<DenoisedChunk> denoised;
+        const bool capture = intro != nullptr && intro->audio == nullptr;
+        const size_t skip = intro != nullptr && !capture ? intro->chunks : 0;
         const auto denoise_start = Clock::now();
         {
             const auto starts = chunk_starts(generated_frames, assets->config, hop_frames);
             denoised.reserve(starts.size());
             std::vector<float> previous_latent;
             std::vector<float> previous_condition;
+            if (skip > 0) {
+                // Preserve absolute chunk indices for the left and right crops.
+                denoised.resize(skip);
+                previous_latent = intro->latent;
+                previous_condition = intro->condition;
+                rng_offset_blocks = intro->next_offset;
+            }
             auto & condition_runtime = ensure_condition();
             auto & flow_runtime = ensure_flow();
-            for (size_t chunk_index = 0; chunk_index < starts.size(); ++chunk_index) {
+            for (size_t chunk_index = skip; chunk_index < starts.size(); ++chunk_index) {
                 const int64_t start = starts[chunk_index];
                 const int64_t end = std::min(start + assets->config.chunk_frames, generated_frames);
                 const int64_t frame_count = end - start;
@@ -323,6 +396,11 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
                     sampling_policy);
                 previous_latent = std::move(carry_latent);
                 previous_condition = std::move(carry_condition);
+                if (capture && chunk_index + 1 == intro->chunks) {
+                    intro->latent = previous_latent;
+                    intro->condition = previous_condition;
+                    intro->next_offset = rng_offset_blocks;
+                }
                 denoised.push_back({std::move(latents), condition_frames});
             }
             release_flow_after_phase();
@@ -331,8 +409,8 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
         runtime::AudioBuffer out;
         out.sample_rate = assets->config.vocoder.sample_rate;
         out.channels = 2;
-        size_t output_samples = 0;
-        for (size_t chunk_index = 0; chunk_index < denoised.size(); ++chunk_index) {
+        size_t output_samples = skip > 0 ? intro->samples : 0;
+        for (size_t chunk_index = skip; chunk_index < denoised.size(); ++chunk_index) {
             const int64_t estimated_decoded_frames =
                 denoised[chunk_index].latent_frames * assets->config.vocoder.hop_length;
             const int64_t left =
@@ -346,9 +424,13 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
             output_samples += static_cast<size_t>(estimated_kept_frames * out.channels);
         }
         out.samples.reserve(output_samples);
+        if (skip > 0) {
+            const auto & pcm = intro->audio->samples;
+            out.samples.insert(out.samples.end(), pcm.begin(), pcm.begin() + static_cast<std::ptrdiff_t>(intro->samples));
+        }
         {
             auto & vocoder_runtime = ensure_vocoder();
-            for (size_t chunk_index = 0; chunk_index < denoised.size(); ++chunk_index) {
+            for (size_t chunk_index = skip; chunk_index < denoised.size(); ++chunk_index) {
                 auto chunk = std::move(denoised[chunk_index]);
                 const auto vocoder_start = Clock::now();
                 const auto audio = vocoder_runtime.decode(chunk.latents, chunk.latent_frames);
@@ -359,6 +441,9 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
                 const int64_t right =
                     chunk_index + 1 == denoised.size() ? 0 : crop_right * assets->config.vocoder.hop_length;
                 detail::append_cropped_interleaved_audio(out, audio, left, right);
+                if (capture && chunk_index + 1 == intro->chunks) {
+                    intro->samples = out.samples.size();
+                }
             }
             release_vocoder_after_phase();
         }
@@ -542,7 +627,7 @@ struct MiniMaxMusic3PipelineRuntime::Impl {
                 std::rethrow_exception(worker_error);
             }
             engine::debug::timing_log_scalar("minimax_music3.pipeline.overlap_fallback", 1.0);
-            return denoise_and_vocode(frame_hiddens, generated_frames, request, rng_offset_blocks);
+            return denoise_and_vocode(frame_hiddens, generated_frames, nullptr, request, rng_offset_blocks);
         }
 
         release_flow_after_phase();

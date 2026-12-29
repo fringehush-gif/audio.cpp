@@ -76,6 +76,36 @@ void test_appends_only_the_uncropped_stereo_frames() {
         "cropped append");
 }
 
+void test_intro_reuse_requires_matching_complete_windows() {
+    using namespace engine::models::minimax_music3;
+    MiniMaxMusic3Config config;
+    config.condition.condition_layers = 1;
+    config.qwen.hidden_size = 1;
+    MiniMaxMusic3Request request;
+    std::vector<float> first(600, 0.0F);
+    auto other = first;
+    const auto chunks = [&](uint64_t seed, uint64_t offset) {
+        return detail::shared_intro_chunks(config, request, {first, 7, 42}, {other, seed, offset});
+    };
+    engine::test::require(chunks(7, 42) == 0, "unlocked take was reused");
+    request.ensemble_prefix_frames = 402;
+    engine::test::require(chunks(7, 42) == 3, "missing completed intro windows");
+    engine::test::require(chunks(8, 42) == 0 && chunks(7, 43) == 0, "noise stream mismatch was ignored");
+    other[400] = 1.0F;
+    engine::test::require(chunks(7, 42) == 3, "suffix affected intro match");
+    other[399] = -0.0F;
+    engine::test::require(chunks(7, 42) == 0, "intro match must use exact bits");
+    other[399] = 0.0F;
+    other.resize(400);
+    engine::test::require(chunks(7, 42) == 0, "unequal lengths were reused");
+    first.resize(400);
+    engine::test::require(chunks(7, 42) == 2, "last window has a different right crop");
+    request.flow_chunk_hop_frames = 150;
+    engine::test::require(chunks(7, 42) == 1, "custom hop ignored");
+    request.ensemble_prefix_frames = 199;
+    engine::test::require(chunks(7, 42) == 0, "partial window was reused");
+}
+
 void test_append_rejects_mismatched_output_format() {
     engine::runtime::AudioBuffer destination{48000, 2, {}};
     const engine::runtime::AudioBuffer chunk{44100, 2, {1.0F, 2.0F}};
@@ -96,6 +126,7 @@ int main() {
         test_projection_rejects_a_truncated_window();
         test_appends_only_the_uncropped_stereo_frames();
         test_append_rejects_mismatched_output_format();
+        test_intro_reuse_requires_matching_complete_windows();
         std::cout << "minimax_music3_pipeline_buffers_test: ok\n";
         return 0;
     } catch (const std::exception & error) {
