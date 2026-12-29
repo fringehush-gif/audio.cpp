@@ -20,6 +20,18 @@ void append_cropped_interleaved_audio(
     int64_t left_frames,
     int64_t right_frames);
 
+struct IntroTake {
+    const std::vector<float> & hiddens;
+    uint64_t seed;
+    uint64_t offset;
+};
+
+size_t shared_intro_chunks(
+    const MiniMaxMusic3Config & config,
+    const MiniMaxMusic3Request & request,
+    IntroTake first,
+    IntroTake candidate);
+
 }  // namespace detail
 
 class MiniMaxMusic3PipelineRuntime {
