@@ -310,6 +310,25 @@ int main(int argc, char ** argv) {
             });
         }
 
+        if (runner.exact_batching()) {
+            // Compare against the same layerwise geometry, including the sampled
+            // request that still needs full logits alongside greedy device scores.
+            std::vector<std::vector<float>> reference;
+            runner.with_session({{"omnivoice.mem_saver", "true"}, {"omnivoice.device_scoring", "false"}},
+                                [&](rt::IOfflineVoiceTaskSession &, rt::IBatchedOfflineVoiceTaskSession & batched) {
+                for (const auto & result : run_batch(batched, requests)) {
+                    reference.push_back(samples_of(result));
+                }
+            });
+            runner.with_session({{"omnivoice.mem_saver", "true"}, {"omnivoice.device_scoring", "true"}},
+                                [&](rt::IOfflineVoiceTaskSession &, rt::IBatchedOfflineVoiceTaskSession & batched) {
+                const auto actual = run_batch(batched, requests);
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    check_identical("layerwise_device_scoring", i, samples_of(actual[i]), reference[i]);
+                }
+            });
+        }
+
         if (failures > 0) {
             std::cout << failures << " check(s) failed\n";
             return 1;

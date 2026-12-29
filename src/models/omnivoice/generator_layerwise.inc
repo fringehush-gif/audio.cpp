@@ -365,7 +365,8 @@ public:
         size_t graph_arena_bytes,
         int64_t batch,
         int64_t total_token_capacity,
-        int64_t target_frame_capacity) {
+        int64_t target_frame_capacity,
+        bool device_scoring) {
         clear_graph();
         runtime_ = std::move(runtime);
         graph_arena_bytes_ = graph_arena_bytes;
@@ -412,14 +413,37 @@ public:
         graph_ = ggml_new_graph_custom(ctx_.get(), 32768, false);
         ggml_set_output(logits_);
         ggml_build_forward_expand(graph_, logits_);
-        buffers_.allocate(ctx_.get(), runtime_->backend(), "OmniVoice layerwise head");
+        if (!device_scoring) {
+            buffers_.allocate(ctx_.get(), runtime_->backend(), "OmniVoice layerwise head");
+            return;
+        }
+
+        // Reuse intermediate storage instead of retaining each vocabulary-sized scoring tensor.
+        auto * mask = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_F32, config.audio_vocab_size);
+        auto * ramp = ggml_new_tensor_1d(ctx_.get(), GGML_TYPE_F32, config.audio_vocab_size);
+        ggml_set_input(mask);
+        ggml_set_input(ramp);
+        // Keep these constants live across denoising steps.
+        ggml_set_output(mask);
+        ggml_set_output(ramp);
+        best_ = build_best_tokens(ctx, logits_, mask, ramp, config.audio_vocab_size);
+        ggml_set_output(best_.tokens);
+        ggml_set_output(best_.log_probs);
+        ggml_build_forward_expand(graph_, best_.tokens);
+        ggml_build_forward_expand(graph_, best_.log_probs);
+        allocator_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(runtime_->backend()));
+        if (!allocator_ || !ggml_gallocr_alloc_graph(allocator_, graph_)) {
+            throw std::runtime_error("failed to allocate OmniVoice layerwise scoring graph");
+        }
+        initialize_scoring_inputs(config, mask, ramp);
     }
 
-    void run(
+    GraphStepOutputs run(
         const std::vector<float> & hidden,
         const std::vector<int32_t> & target_indices,
         const std::vector<float> & guidance_scales,
-        std::vector<float> & logits,
+        bool read_logits,
+        bool read_best_tokens,
         double & compute_ms,
         double & readback_ms) {
         if (graph_ == nullptr || logits_ == nullptr || runtime_ == nullptr) {
@@ -437,16 +461,25 @@ public:
             throw std::runtime_error("OmniVoice layerwise head graph compute failed");
         }
         compute_ms += engine::debug::elapsed_ms(compute_start, compute_end);
-        const size_t logits_count = static_cast<size_t>(
-            batch_ * target_frame_capacity_ * runtime_->assets().config.num_audio_codebook *
-            runtime_->assets().config.audio_vocab_size);
-        if (logits.size() != logits_count) {
-            logits.assign(logits_count, 0.0F);
-        }
+        GraphStepOutputs out;
         const auto readback_start = Clock::now();
-        ggml_backend_tensor_get(logits_, logits.data(), 0, logits.size() * sizeof(float));
-        const auto readback_end = Clock::now();
-        readback_ms += engine::debug::elapsed_ms(readback_start, readback_end);
+        const size_t rows = static_cast<size_t>(
+            batch_ * target_frame_capacity_ * runtime_->assets().config.num_audio_codebook);
+        if (read_logits) {
+            logits_host_.resize(rows * static_cast<size_t>(runtime_->assets().config.audio_vocab_size));
+            ggml_backend_tensor_get(logits_, logits_host_.data(), 0, logits_host_.size() * sizeof(float));
+            out.logits = &logits_host_;
+        }
+        if (read_best_tokens) {
+            tokens_host_.resize(rows);
+            scores_host_.resize(rows);
+            ggml_backend_tensor_get(best_.tokens, tokens_host_.data(), 0, rows * sizeof(int32_t));
+            ggml_backend_tensor_get(best_.log_probs, scores_host_.data(), 0, rows * sizeof(float));
+            out.best_tokens = &tokens_host_;
+            out.best_log_probs = &scores_host_;
+        }
+        readback_ms += engine::debug::elapsed_ms(readback_start, Clock::now());
+        return out;
     }
 
     void clear_graph() {
@@ -454,6 +487,11 @@ public:
             engine::core::release_backend_graph_resources(runtime_->backend(), graph_);
         }
         graph_ = nullptr;
+        if (allocator_) {
+            ggml_gallocr_free(allocator_);
+            allocator_ = nullptr;
+        }
+        best_ = {};
         logits_ = nullptr;
         guidance_scales_ = nullptr;
         target_indices_ = nullptr;
@@ -474,6 +512,11 @@ private:
     ggml_tensor * logits_ = nullptr;
     ggml_cgraph * graph_ = nullptr;
     GraphBufferSet buffers_;
+    ggml_gallocr_t allocator_ = nullptr;
+    BestTokenTensors best_;
+    std::vector<float> logits_host_;
+    std::vector<int32_t> tokens_host_;
+    std::vector<float> scores_host_;
 };
 
 class Qwen3DiffusionLayerwiseGraph final : public Qwen3DiffusionGraph {
@@ -481,9 +524,11 @@ public:
     Qwen3DiffusionLayerwiseGraph(
         std::shared_ptr<Qwen3DiffusionWeightsRuntime> runtime,
         size_t graph_arena_bytes,
-        const std::vector<GraphItemShape> & items)
+        const std::vector<GraphItemShape> & items,
+        bool device_scoring)
         : runtime_(std::move(runtime)),
-          graph_arena_bytes_(graph_arena_bytes) {
+          graph_arena_bytes_(graph_arena_bytes),
+          device_scoring_(device_scoring) {
         rebuild(items);
     }
 
@@ -513,7 +558,8 @@ public:
 
         const auto build_start = Clock::now();
         embedding_.rebuild(runtime_, graph_arena_bytes_, 2 * batch_capacity_, total_tokens_capacity_);
-        head_.rebuild(runtime_, graph_arena_bytes_, batch_capacity_, total_tokens_capacity_, target_frame_capacity_);
+        head_.rebuild(runtime_, graph_arena_bytes_, batch_capacity_, total_tokens_capacity_,
+                      target_frame_capacity_, device_scoring_);
         const auto build_end = Clock::now();
         rebuild_build_ms_ = engine::debug::elapsed_ms(build_start, build_end);
         rebuild_alloc_ms_ = 0.0;
@@ -528,7 +574,6 @@ public:
             false);
         hidden_a_.clear();
         hidden_b_.clear();
-        logits_host_.clear();
         rebuild_init_ms_ = engine::debug::elapsed_ms(init_start, Clock::now());
     }
 
@@ -545,11 +590,11 @@ public:
     }
 
     bool computes_best_tokens() const noexcept override {
-        return false;
+        return device_scoring_;
     }
 
-    GraphStepOutputs compute(bool, bool read_best_tokens, double & compute_ms, double & readback_ms) override {
-        if (read_best_tokens) {
+    GraphStepOutputs compute(bool read_logits, bool read_best_tokens, double & compute_ms, double & readback_ms) override {
+        if (read_best_tokens && !device_scoring_) {
             throw std::runtime_error("OmniVoice layerwise generator does not score on the device");
         }
         if (!host_.prepared()) {
@@ -581,16 +626,14 @@ public:
                 readback_ms);
             std::swap(input, output);
         }
-        head_.run(
+        return head_.run(
             *input,
             host_.target_indices,
             host_.guidance_scales,
-            logits_host_,
+            read_logits,
+            read_best_tokens,
             compute_ms,
             readback_ms);
-        GraphStepOutputs out;
-        out.logits = &logits_host_;
-        return out;
     }
 
     int64_t batch_capacity() const noexcept override { return batch_capacity_; }
@@ -610,7 +653,7 @@ private:
     BatchedGraphInputs host_;
     std::vector<float> hidden_a_;
     std::vector<float> hidden_b_;
-    std::vector<float> logits_host_;
+    bool device_scoring_;
     double rebuild_clear_ms_ = 0.0;
     double rebuild_build_ms_ = 0.0;
     double rebuild_alloc_ms_ = 0.0;
