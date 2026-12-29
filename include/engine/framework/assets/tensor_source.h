@@ -87,6 +87,10 @@ public:
     [[nodiscard]] virtual std::vector<TensorMetadata> tensors() const = 0;
     virtual void release_storage() const {}
     [[nodiscard]] virtual RawTensorData require_tensor_data(std::string_view name) const = 0;
+    // Native matrix rows in request order, including duplicates. A source without
+    // selective access returns nullopt so callers can retain their dense path.
+    [[nodiscard]] virtual std::optional<TensorData> try_read_matrix_rows(
+        std::string_view, const std::vector<int32_t> &) const { return std::nullopt; }
     [[nodiscard]] virtual std::vector<float> require_f32(
         std::string_view name,
         const std::optional<std::vector<int64_t>> & expected_shape = std::nullopt) const = 0;

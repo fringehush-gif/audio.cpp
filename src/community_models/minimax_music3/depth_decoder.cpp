@@ -1,4 +1,5 @@
 #include "engine/community_models/minimax_music3/depth_decoder.h"
+#include "engine/community_models/minimax_music3/prompt.h"
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/debug/profiler.h"
@@ -270,6 +271,15 @@ struct MiniMaxMusic3DepthDecoderRuntime::Impl {
         release_runtime_graphs();
     }
 
+    int32_t semantic_row(int32_t code) const {
+        const MiniMaxMusic3Prompt prompt;
+        if (code < 0 || code >= prompt.semantic_vocab_size) {
+            throw std::runtime_error("MiniMax Music 3 invalid semantic code");
+        }
+        return global_token_embedding.shape.dims[0] == prompt.semantic_vocab_size
+            ? code : prompt.audio_code_offset + code;
+    }
+
     DecodeGraph & decode_graph(int64_t codebook, int64_t rows) {
         const int64_t sequence_steps = codebook + 1;
         auto & slot = decode_graphs[static_cast<size_t>(codebook - 1)];
@@ -307,7 +317,7 @@ struct MiniMaxMusic3DepthDecoderRuntime::Impl {
             weights.projection);
         hidden0 = core::reshape_tensor(ctx, hidden0, core::TensorShape::from_dims({rows, 1, config.hidden_size}));
 
-        auto semantic = modules::EmbeddingModule({assets->config.qwen.vocab_size, config.hidden_size})
+        auto semantic = modules::EmbeddingModule({global_token_embedding.shape.dims[0], config.hidden_size})
                             .build(ctx, out.semantic_ids, global_token_embedding);
         semantic = modules::LinearModule({config.hidden_size, config.hidden_size, false}).build(
             ctx,
@@ -381,7 +391,7 @@ struct MiniMaxMusic3DepthDecoderRuntime::Impl {
         feedback.residual_ids = core::make_tensor(ctx, GGML_TYPE_I32, core::TensorShape::from_dims({config.codebooks - 1}));
         ggml_set_input(feedback.semantic_id.tensor);
         ggml_set_input(feedback.residual_ids.tensor);
-        auto semantic = modules::EmbeddingModule({assets->config.qwen.vocab_size, config.hidden_size})
+        auto semantic = modules::EmbeddingModule({global_token_embedding.shape.dims[0], config.hidden_size})
                             .build(ctx, feedback.semantic_id, global_token_embedding);
         auto residual = modules::EmbeddingModule({
                             config.audio_vocab_size * (config.codebooks - 1),
@@ -451,7 +461,7 @@ struct MiniMaxMusic3DepthDecoderRuntime::Impl {
 
         semantic_ids_scratch.resize(static_cast<size_t>(rows));
         for (int64_t song = 0; song < songs; ++song) {
-            const int32_t id = semantic_codes[static_cast<size_t>(song)] + 151675;
+            const int32_t id = semantic_row(semantic_codes[static_cast<size_t>(song)]);
             semantic_ids_scratch[static_cast<size_t>(2 * song)] = id;
             semantic_ids_scratch[static_cast<size_t>(2 * song + 1)] = id;
         }
@@ -596,7 +606,7 @@ struct MiniMaxMusic3DepthDecoderRuntime::Impl {
             auto & graph = decode_graph(codebook, rows);
             semantic_ids_scratch.resize(static_cast<size_t>(rows));
             for (int64_t song = 0; song < songs; ++song) {
-                const int32_t id = semantic_codes[static_cast<size_t>(song)] + 151675;
+                const int32_t id = semantic_row(semantic_codes[static_cast<size_t>(song)]);
                 semantic_ids_scratch[static_cast<size_t>(2 * song)] = id;
                 semantic_ids_scratch[static_cast<size_t>(2 * song + 1)] = id;
             }
@@ -696,7 +706,7 @@ struct MiniMaxMusic3DepthDecoderRuntime::Impl {
             throw std::runtime_error("MiniMax Music 3 feedback code count mismatch");
         }
         auto & graph = ensure_feedback_graph();
-        const int32_t semantic_id = codes.front() + 151675;
+        const int32_t semantic_id = semantic_row(codes.front());
         std::vector<int32_t> residual_ids(static_cast<size_t>(config.codebooks - 1));
         for (int64_t i = 1; i < config.codebooks; ++i) {
             residual_ids[static_cast<size_t>(i - 1)] =
