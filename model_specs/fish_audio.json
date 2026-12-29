@@ -196,7 +196,7 @@
       {
         "name": "codec_window_frames",
         "type": "int",
-        "description": "Offline codec decode window in frames; bounds codec device memory by the window. 0 decodes the whole generation in one graph; default 0. Try 32 where the whole decode does not fit on the device.",
+        "description": "Offline codec decode window in frames. The default 0 prefers one full graph. On CUDA, clips longer than 32 frames can fall back to 32-frame windows if the workspace does not fit. Set 32 to use windows directly.",
         "required": false,
         "min": 0,
         "default": 0

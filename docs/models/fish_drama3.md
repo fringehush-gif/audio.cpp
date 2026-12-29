@@ -250,6 +250,16 @@ checkpoint or session setting, or leaves the optional value unset as described.
 | `top_k` | `int` | `4097` | Top-k candidate count. The default 4097 keeps every candidate (no cap), as Fish's Drama 3 Space does; 30 can stall in long silences. Declared range: minimum 1. |
 | `seed` | `int` | Model/session default | Reproducible native sampling seed. Declared range: minimum 0. |
 
+## Automatic offline decoder recovery
+
+With the default whole-clip decoder on CUDA, audio.cpp measures the graph
+workspace before decoding clips longer than 32 codec frames. If the graph
+exceeds available memory or its workspace allocation fails, the decoder tries
+32-frame causal windows using the already generated codes. This can change
+waveform rounding. The trace reports `fish_codec.offline.recovery_window_frames`
+on recovery. An explicit positive `codec_window_frames` keeps its chosen size.
+This does not recover failures during model loading or token generation.
+
 ## Session Options (use with `--session-option`)
 
 MoE defaults: resident banks, pinning off, 32 cache slots, one read thread,
@@ -274,7 +284,7 @@ are rejected without staging, preserving alias equivalence.
 | `fish_drama3.tower_prefill_cache_mb` | `int` | `256` | Bounded cache of audio-tower prefill graphs, in MiB. Reuses exact shapes and their CUDA captures. Zero disables it. Declared range: minimum 0, maximum 4096. |
 | `fish_drama3.codec_batch_frames` | `int` | `4` | Streaming codec batch ceiling. Starts at one frame and grows to this size; partial final batches are flushed. Offline decoding is unchanged. Declared range: minimum 1. |
 | `fish_drama3.codec_async_decode` | `bool` | `true` | Overlap streaming codec decoding with AR generation on the dedicated codec backend. Uses a bounded queue and waits for all audio before completing the request. |
-| `fish_drama3.codec_window_frames` | `int` | `0` | Offline codec decode window in frames. 0 decodes the whole generation in one graph, which grows with the take (about 5 MiB of device memory per frame). A window bounds codec device memory by the window instead of the generation length and keeps the window graph for the next take. Turn it on (`32`) where the whole decode does not fit beside the model, for example long takes on a 12 GB card. Declared range: minimum 0. |
+| `fish_drama3.codec_window_frames` | `int` | `0` | Offline codec decode window in frames. The default 0 prefers one full graph. On CUDA, clips longer than 32 frames can fall back to 32-frame windows if the workspace does not fit. Set 32 to use windows directly. A full graph needs roughly 5 MiB per frame. An explicit window bounds workspace and allows graph reuse across requests. |
 | `fish_drama3.codec_overlap` | `bool` | `false` | With an offline codec window, decode each window on a worker while the AR model generates, so only the last window is decoded after generation. It adds a worker thread that shares the device with the backbone; turn it on together with `codec_window_frames` to hide the window decodes behind generation. |
 | `fish_drama3.device_sampling` | `bool` | `false` | Enable tower decode and codebook sampling in one cached backend graph. Disabled by default; enabled by cuda_perf unless explicitly overridden. Uses F32 probabilities; sampled outputs may differ from the host sampler. |
 | `fish_drama3.reuse_prefill` | `bool` | `false` | Reuse the most recent complete tokenized prompt and its prefill state in an offline session with resident experts. |
