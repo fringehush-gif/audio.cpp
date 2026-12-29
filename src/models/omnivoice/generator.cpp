@@ -1043,6 +1043,20 @@ BestTokenTensors build_best_tokens(
     return out;
 }
 
+void initialize_scoring_inputs(
+    const OmniVoiceConfig & config,
+    ggml_tensor * mask_bias_,
+    ggml_tensor * index_ramp_) {
+    std::vector<float> mask_bias(static_cast<size_t>(config.audio_vocab_size), 0.0F);
+    mask_bias[static_cast<size_t>(config.audio_mask_id)] = std::numeric_limits<float>::lowest();
+    ggml_backend_tensor_set(mask_bias_, mask_bias.data(), 0, mask_bias.size() * sizeof(float));
+    std::vector<float> index_ramp(static_cast<size_t>(config.audio_vocab_size), 0.0F);
+    for (int64_t token = 0; token < config.audio_vocab_size; ++token) {
+        index_ramp[static_cast<size_t>(token)] = static_cast<float>(config.audio_vocab_size - token);
+    }
+    ggml_backend_tensor_set(index_ramp_, index_ramp.data(), 0, index_ramp.size() * sizeof(float));
+}
+
 // What one decoding step reads back. Pointers are null for outputs that were
 // not requested.
 struct GraphStepOutputs {
@@ -1353,14 +1367,7 @@ public:
             ggml_backend_tensor_set(positions_, position_values.data(), 0, position_values.size() * sizeof(int32_t));
         }
         if (device_scoring_) {
-            std::vector<float> mask_bias(static_cast<size_t>(config.audio_vocab_size), 0.0F);
-            mask_bias[static_cast<size_t>(config.audio_mask_id)] = std::numeric_limits<float>::lowest();
-            ggml_backend_tensor_set(mask_bias_, mask_bias.data(), 0, mask_bias.size() * sizeof(float));
-            std::vector<float> index_ramp(static_cast<size_t>(config.audio_vocab_size), 0.0F);
-            for (int64_t token = 0; token < config.audio_vocab_size; ++token) {
-                index_ramp[static_cast<size_t>(token)] = static_cast<float>(config.audio_vocab_size - token);
-            }
-            ggml_backend_tensor_set(index_ramp_, index_ramp.data(), 0, index_ramp.size() * sizeof(float));
+            initialize_scoring_inputs(config, mask_bias_, index_ramp_);
         }
         logits_host_.clear();
         best_tokens_host_.clear();
@@ -2206,7 +2213,8 @@ std::vector<OmniVoiceGeneratedAudioTokens> OmniVoiceQwen3DiffusionRuntime::gener
                     impl_->forward_graph = std::make_unique<Qwen3DiffusionLayerwiseGraph>(
                         impl_->runtime,
                         impl_->graph_arena_bytes,
-                        shapes);
+                        shapes,
+                        impl_->device_scoring && impl_->runtime->backend_type() == core::BackendType::Cuda);
                 } else {
                     impl_->forward_graph = std::make_unique<Qwen3DiffusionForwardGraph>(
                         impl_->runtime,
@@ -2280,7 +2288,7 @@ std::vector<OmniVoiceGeneratedAudioTokens> OmniVoiceQwen3DiffusionRuntime::gener
         }
 
         // Greedy-class requests use the device scores when the graph has
-        // them; sampled-class requests (and the layerwise graph) need the
+        // them; sampled-class requests need the
         // full logits on the host.
         bool any_greedy = false;
         bool any_sampled = false;
