@@ -290,6 +290,22 @@ std::vector<std::byte> quantize_f32_rows(
     return bytes;
 }
 
+// Only standard CPU and CUDA buffers are verified here. Repacked CPU weights and
+// split CUDA buffers, for example, require one write of the entire tensor.
+bool supports_row_upload(const ggml_tensor * tensor) {
+    if (!tensor) return false;
+    auto * buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (!buffer) return false;
+    auto * type = ggml_backend_buffer_get_type(buffer);
+    if (!type) return false;
+    if (type == ggml_backend_cpu_buffer_type()) return true;
+    auto * device = ggml_backend_buft_get_device(type);
+    if (!device || type != ggml_backend_dev_buffer_type(device)) return false;
+    auto * reg = ggml_backend_dev_backend_reg(device);
+    const char * name = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return name && std::strcmp(name, "CUDA") == 0;
+}
+
 void set_tensor_bytes(ggml_tensor * tensor, const void * data, size_t bytes, std::string_view name) {
     if (tensor == nullptr) {
         throw std::runtime_error("cannot upload to a null backend tensor: " + std::string(name));
@@ -946,7 +962,8 @@ public:
         // Keep enough rows for parallel quantization, but avoid a full F32 copy of large tables.
         constexpr int64_t slab_elements = 8 * kQuantizeChunkElements;
         if (shape.rank >= 2 && shape.num_elements() > slab_elements && ggml_is_quantized(type) &&
-            (info.type == GGML_TYPE_F32 || info.type == GGML_TYPE_F16 || info.type == GGML_TYPE_BF16)) {
+            (info.type == GGML_TYPE_F32 || info.type == GGML_TYPE_F16 || info.type == GGML_TYPE_BF16) &&
+            supports_row_upload(tensor)) {
             upload_quantized_rows(tensor, info, shape, type, slab_elements);
             return;
         }
@@ -1039,7 +1056,7 @@ private:
             }
             const auto values = decode_tensor_data_f32(info.logical_name, TensorData{part, info.type, std::move(raw)});
             const auto bytes = quantize_f32_rows(info.logical_name, values, part, type);
-            // The quantizer already owns bounded host staging memory, including on HIP.
+            // The quantized bytes remain live through the synchronous upload.
             ggml_backend_tensor_set(tensor, bytes.data(), first * output_stride, bytes.size());
             first += count;
         }
