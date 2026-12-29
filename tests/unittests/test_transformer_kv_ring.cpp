@@ -354,6 +354,52 @@ void test_direct_import() {
     std::cout << "direct import done\n";
 }
 
+void test_reused_import_staging() {
+    for (const auto type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        auto a = make_tensors(6, 1, type);
+        auto b = make_tensors(6, 1, type);
+        runtime::TransformerKVCacheOptions options;
+        options.allow_f16_storage = true;
+        options.allow_bf16_storage = true;
+        options.lazy_import_scratch = type != GGML_TYPE_F32;
+        runtime::TransformerBatchedKVCache cache(3, 2, 1, {a.keys, b.keys}, {a.values, b.values}, options);
+        runtime::TransformerBatchedKVState state;
+        state.batch_size = 2;
+        state.current_end = 3;
+        state.layers = {{3, {1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}},
+                        {3, {13, 14, 15, 16, 17, 18}, {19, 20, 21, 22, 23, 24}}};
+        cache.import_state(state);
+        const auto full = cache.export_state();
+        check(full.layers[0].key == state.layers[0].key && full.layers[1].value == state.layers[1].value,
+              "batched import keeps layers distinct");
+
+        state.current_end = 2;
+        state.valid_steps_by_batch = {0, 2};
+        state.current_end_by_batch = {0, 2};
+        state.layers = {{2, {31, 32}, {33, 34}}, {2, {41, 42}, {43, 44}}};
+        cache.import_state(state);
+        const auto shorter = cache.export_state();
+        check(shorter.layers[0].value == std::vector<float>({0, 0, 33, 34}) &&
+              shorter.layers[1].key == std::vector<float>({0, 0, 41, 42}),
+              "shorter import clears unused lanes on every layer");
+        state.layers[1].key.pop_back();
+        bool rejected = false;
+        try { cache.import_state(state); } catch (const std::runtime_error &) { rejected = true; }
+        check(rejected, "reject malformed second layer after staging reuse");
+
+        options.ring_mode = true;
+        options.ring_pinned_steps = 1;
+        runtime::TransformerKVCache ring(6, 1, {a.keys, b.keys}, {a.values, b.values}, options);
+        runtime::TransformerKVState wrapped;
+        wrapped.current_end = 8;
+        wrapped.layers = {tagged_layer({0, 3, 4, 5, 6, 7}, 1), tagged_layer({10, 13, 14, 15, 16, 17}, 1)};
+        ring.import_state(wrapped);
+        const auto restored = ring.export_state();
+        check(restored.layers[0].key == wrapped.layers[0].key && restored.layers[1].value == wrapped.layers[1].value,
+              "ring import keeps distinct pinned and wrapped rows across layers");
+    }
+}
+
 void test_batched_truncate() {
     constexpr int64_t steps = 8, elems = 4;
     auto tensors = make_tensors(2 * steps, elems);
@@ -414,6 +460,7 @@ int main() {
         test_non_ring_regression();
         test_bucketed_cache_steps();
         test_direct_import();
+        test_reused_import_staging();
         test_batched_truncate();
     } catch (const std::exception & e) {
         std::cerr << "ERROR: " << e.what() << "\n";

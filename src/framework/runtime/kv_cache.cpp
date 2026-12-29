@@ -127,9 +127,11 @@ TransformerKVCache::TransformerKVCache(
         layers_.push_back(LayerCache{
             std::move(keys[layer]),
             std::move(values[layer]),
-            std::vector<float>(cache_elems, 0.0F),
-            std::vector<float>(cache_elems, 0.0F),
         });
+    }
+    if (!layers_.empty()) {
+        import_key_scratch_.resize(cache_elems);
+        import_value_scratch_.resize(cache_elems);
     }
 }
 
@@ -156,6 +158,12 @@ void TransformerKVCache::import_state(const TransformerKVState & state) {
         throw std::runtime_error("TransformerKVCache state valid_steps exceeds cache capacity");
     }
     valid_steps_ = state_steps;
+    // Every layer overwrites the same valid slots. Zero the padding once per import.
+    if (!options_.direct_import) {
+        const size_t cache_elems = static_cast<size_t>(cache_steps_ * step_elems_);
+        import_key_scratch_.assign(cache_elems, 0.0F);
+        import_value_scratch_.assign(cache_elems, 0.0F);
+    }
     for (size_t layer = 0; layer < layers_.size(); ++layer) {
         auto & cache = layers_[layer];
         const auto & source = state.layers[layer];
@@ -183,28 +191,23 @@ void TransformerKVCache::import_state(const TransformerKVState & state) {
             continue;
         }
         if (cache_steps_ > 0) {
-            const size_t cache_elems = static_cast<size_t>(cache_steps_ * step_elems_);
-            cache.import_key_scratch.resize(cache_elems);
-            cache.import_value_scratch.resize(cache_elems);
-            std::fill(cache.import_key_scratch.begin(), cache.import_key_scratch.end(), 0.0F);
-            std::fill(cache.import_value_scratch.begin(), cache.import_value_scratch.end(), 0.0F);
             if (keep_elems > 0) {
                 if (!options_.ring_mode) {
-                    std::copy(source.key.begin(), source.key.end(), cache.import_key_scratch.begin());
-                    std::copy(source.value.begin(), source.value.end(), cache.import_value_scratch.begin());
+                    std::copy(source.key.begin(), source.key.end(), import_key_scratch_.begin());
+                    std::copy(source.value.begin(), source.value.end(), import_value_scratch_.begin());
                 } else {
                     for (int64_t row = 0; row < state_steps; ++row) {
                         const int64_t position = ring_stored_position(
                             row, state_steps, current_end_, options_.ring_pinned_steps);
                         copy_cache_row(
-                            source.key, row, cache.import_key_scratch, slot_for_position(position), step_elems_);
+                            source.key, row, import_key_scratch_, slot_for_position(position), step_elems_);
                         copy_cache_row(
-                            source.value, row, cache.import_value_scratch, slot_for_position(position), step_elems_);
+                            source.value, row, import_value_scratch_, slot_for_position(position), step_elems_);
                     }
                 }
             }
-            write_cache_tensor(cache.key_tensor, cache.import_key_scratch, options_);
-            write_cache_tensor(cache.value_tensor, cache.import_value_scratch, options_);
+            write_cache_tensor(cache.key_tensor, import_key_scratch_, options_);
+            write_cache_tensor(cache.value_tensor, import_value_scratch_, options_);
         }
     }
 }
@@ -383,9 +386,11 @@ TransformerBatchedKVCache::TransformerBatchedKVCache(
         layers_.push_back(LayerCache{
             std::move(keys[layer]),
             std::move(values[layer]),
-            std::vector<float>(cache_elems, 0.0F),
-            std::vector<float>(cache_elems, 0.0F),
         });
+    }
+    if (!layers_.empty()) {
+        import_key_scratch_.resize(cache_elems);
+        import_value_scratch_.resize(cache_elems);
     }
 }
 
@@ -420,17 +425,16 @@ void TransformerBatchedKVCache::import_state(const TransformerBatchedKVState & s
         throw std::runtime_error("TransformerBatchedKVCache state valid_steps exceeds cache capacity");
     }
     valid_steps_ = state_steps;
+    // Every layer overwrites the same valid slots. Zero the padding once per import.
+    const size_t cache_elems = static_cast<size_t>(batch_size_ * cache_steps_ * row_elems_);
+    import_key_scratch_.assign(cache_elems, 0.0F);
+    import_value_scratch_.assign(cache_elems, 0.0F);
     for (size_t layer = 0; layer < layers_.size(); ++layer) {
         auto & cache = layers_[layer];
         const auto & source = state.layers[layer];
         if (valid_steps_by_batch_.empty() && source.valid_steps != state_steps) {
             throw std::runtime_error("TransformerBatchedKVCache requires consistent valid_steps across all layers");
         }
-        const size_t cache_elems = static_cast<size_t>(batch_size_ * cache_steps_ * row_elems_);
-        cache.import_key_scratch.resize(cache_elems);
-        cache.import_value_scratch.resize(cache_elems);
-        std::fill(cache.import_key_scratch.begin(), cache.import_key_scratch.end(), 0.0F);
-        std::fill(cache.import_value_scratch.begin(), cache.import_value_scratch.end(), 0.0F);
         const bool variable_rows = !valid_steps_by_batch_.empty();
         size_t src_offset = 0;
         if (!variable_rows) {
@@ -457,11 +461,11 @@ void TransformerBatchedKVCache::import_state(const TransformerBatchedKVState & s
             std::copy(
                 source.key.begin() + static_cast<std::ptrdiff_t>(src_offset),
                 source.key.begin() + static_cast<std::ptrdiff_t>(src_offset + copy_elems),
-                cache.import_key_scratch.begin() + static_cast<std::ptrdiff_t>(dst_offset));
+                import_key_scratch_.begin() + static_cast<std::ptrdiff_t>(dst_offset));
             std::copy(
                 source.value.begin() + static_cast<std::ptrdiff_t>(src_offset),
                 source.value.begin() + static_cast<std::ptrdiff_t>(src_offset + copy_elems),
-                cache.import_value_scratch.begin() + static_cast<std::ptrdiff_t>(dst_offset));
+                import_value_scratch_.begin() + static_cast<std::ptrdiff_t>(dst_offset));
             if (variable_rows) {
                 src_offset += copy_elems;
             }
@@ -469,8 +473,8 @@ void TransformerBatchedKVCache::import_state(const TransformerBatchedKVState & s
         if (variable_rows && src_offset != source.key.size()) {
             throw std::runtime_error("TransformerBatchedKVCache compact source tensor has trailing values");
         }
-        write_cache_tensor(cache.key_tensor, cache.import_key_scratch, options_);
-        write_cache_tensor(cache.value_tensor, cache.import_value_scratch, options_);
+        write_cache_tensor(cache.key_tensor, import_key_scratch_, options_);
+        write_cache_tensor(cache.value_tensor, import_value_scratch_, options_);
     }
 }
 
