@@ -986,12 +986,12 @@ core::TensorValue build_guided_logits(
     auto conditional_logits = modules::SliceModule({0, 0, batch}).build(ctx, logits);
     auto unconditional_logits = modules::SliceModule({0, batch, batch}).build(ctx, logits);
     auto scale = core::reshape_tensor(ctx, guidance_scales, core::TensorShape::from_dims({batch, 1, 1}));
-    auto scale_expanded = modules::RepeatModule({conditional_logits.shape}).build(ctx, scale);
     auto diff = core::wrap_tensor(
         ggml_sub(ctx.ggml, conditional_logits.tensor, unconditional_logits.tensor),
         conditional_logits.shape,
         GGML_TYPE_F32);
-    auto scaled_diff = modules::MulModule{}.build(ctx, diff, scale_expanded);
+    // Broadcast the per-request scale over frames and classes without a logits-sized repeat.
+    auto scaled_diff = modules::MulModule(true).build(ctx, diff, scale);
     auto combined = modules::AddModule{}.build(ctx, conditional_logits, scaled_diff);
     return ensure_contiguous(ctx, combined);
 }
