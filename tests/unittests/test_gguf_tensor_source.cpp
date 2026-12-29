@@ -866,13 +866,15 @@ void test_large_gguf_quantized_upload() {
     const auto input = root / "weights.safetensors";
     const auto path = root / "model.gguf";
     // Cross the slab boundary with a short tail. Adjacent rows must be distinguishable.
-    constexpr int64_t rows = 32771;
+    constexpr int64_t rows = 131075;
     constexpr int64_t cols = 256;
     {
-        std::vector<float> values(rows * cols);
-        for (size_t i = 0; i < values.size(); ++i) values[i] = (static_cast<float>(i % 1021) - 510) / 137;
+        std::vector<ggml_bf16_t> values(rows * cols);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = ggml_fp32_to_bf16((static_cast<float>(i % 1021) - 510) / 137);
+        }
         io::write_safetensors_file(input, {
-            {"projection.weight", "F32", {rows, cols}, bytes_for(values)},
+            {"projection.weight", "BF16", {rows, cols}, bytes_for(values)},
             {"prefix.weight", "F32", {1, cols}, bytes_for(std::vector<float>(cols, 0.25F))},
         });
     }

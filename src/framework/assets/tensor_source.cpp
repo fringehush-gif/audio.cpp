@@ -960,7 +960,7 @@ public:
         const ggml_type type = ggml_type_for_tensor_storage(resolve_tensor_storage_type(*this, name, storage_type));
         auto lock = lock_storage();
         // Keep enough rows for parallel quantization, but avoid a full F32 copy of large tables.
-        constexpr int64_t slab_elements = 8 * kQuantizeChunkElements;
+        constexpr int64_t slab_elements = 32 * kQuantizeChunkElements;
         if (shape.rank >= 2 && shape.num_elements() > slab_elements && ggml_is_quantized(type) &&
             (info.type == GGML_TYPE_F32 || info.type == GGML_TYPE_F16 || info.type == GGML_TYPE_BF16) &&
             supports_row_upload(tensor)) {
