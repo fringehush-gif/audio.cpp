@@ -109,8 +109,6 @@ private:
     struct LayerCache {
         core::TensorValue key_tensor;
         core::TensorValue value_tensor;
-        std::vector<float> import_key_scratch;
-        std::vector<float> import_value_scratch;
     };
 
     int64_t cache_steps_ = 0;
@@ -119,6 +117,9 @@ private:
     int64_t current_end_ = 0;
     TransformerKVCacheOptions options_;
     std::vector<LayerCache> layers_;
+    // Synchronous imports need staging for only one layer at a time.
+    std::vector<float> import_key_scratch_;
+    std::vector<float> import_value_scratch_;
 };
 
 struct BatchedKVLayerState {
@@ -176,8 +177,6 @@ private:
     struct LayerCache {
         core::TensorValue key_tensor;
         core::TensorValue value_tensor;
-        std::vector<float> import_key_scratch;
-        std::vector<float> import_value_scratch;
     };
 
     int64_t cache_steps_ = 0;
@@ -189,6 +188,9 @@ private:
     std::vector<int64_t> current_end_by_batch_;
     TransformerKVCacheOptions options_;
     std::vector<LayerCache> layers_;
+    // Synchronous imports need staging for only one layer at a time.
+    std::vector<float> import_key_scratch_;
+    std::vector<float> import_value_scratch_;
 };
 
 core::TensorValue view_transformer_kv_cache_steps(
